@@ -4,7 +4,7 @@ import uuid
 
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import BaseFilter, Command, CommandStart
 from aiogram.types import ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 
@@ -22,6 +22,21 @@ from app.services.growth.service import (
 
 logger = get_logger(__name__)
 router = Router()
+
+
+class GrowthRoundStartFilter(BaseFilter):
+    """Reserve /start deep links containing a Growth round UUID for this router."""
+
+    async def __call__(self, message: Message) -> bool:
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) != 2:
+            return False
+        payload = parts[1].strip().removeprefix("growth_")
+        try:
+            uuid.UUID(payload)
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return True
 
 
 def _message_file(message: Message) -> tuple[str | None, str | None, bool]:
@@ -156,7 +171,7 @@ async def _notify_admins(message: Message, entry: dict) -> None:
             )
 
 
-@router.message(CommandStart())
+@router.message(CommandStart(), GrowthRoundStartFilter())
 async def growth_start(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
     logger.info("handler_matched", name="growth_start", user_id=user_id)
@@ -189,13 +204,13 @@ async def growth_start(message: Message) -> None:
         return
     await message.answer(
         "Welcome to the Growth Challenge. Send a screenshot or forward your proof here privately. "
-        "Each person may submit up to three proofs per round. Use /leaderboard to see the top inviters.",
+        "Each person may submit up to three proofs per round. Use /growthleaderboard to see the top inviters.",
         parse_mode=None,
     )
     logger.info("reply_sent", handler="growth_start", user_id=user_id)
 
 
-@router.message(Command("leaderboard"))
+@router.message(Command("growthleaderboard"))
 async def growth_leaderboard_command(message: Message) -> None:
     if not message.from_user or message.from_user.is_bot:
         return

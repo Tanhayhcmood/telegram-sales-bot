@@ -24,6 +24,10 @@ class LanguageSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await detect_language("۸", fallback_language="fa"), "fa")
         self.assertEqual(await detect_language("8", fallback_language="en"), "en")
         self.assertEqual(await detect_language("۸", fallback_language="en"), "en")
+        self.assertEqual(await detect_language("بله", fallback_language="fa"), "fa")
+        self.assertEqual(await detect_language("باشه", fallback_language="fa"), "fa")
+        self.assertEqual(await detect_language("yes", fallback_language="fa"), "fa")
+        self.assertEqual(await detect_language("yes", fallback_language="en"), "en")
 
 
 if __name__ == "__main__":

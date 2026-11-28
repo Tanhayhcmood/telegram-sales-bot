@@ -24,8 +24,10 @@ from app.services.sales.direct_questions import (
 )
 from app.services.sales.payment import (
     get_payment_reply,
+    is_payment_selection_confirmation,
     is_payment_only_request,
     is_purchase_intent,
+    payment_selection_clarification,
     split_payment_message,
 )
 from app.services.sales.quick_support import get_quick_support_reply
@@ -56,7 +58,8 @@ from app.services.monitoring.metrics_collector import increment_daily_stat
 from app.cache.redis_client import cache_get, cache_set
 from app.services.userbot.challenge_dm_guard import should_silence_challenge_dm
 from app.services.userbot.outbound_guard import (
-    SAFE_FALLBACK,
+    ai_paused_reply,
+    ai_throttled_reply,
     claim_customer_message,
     claim_ai_reply_slot,
     complete_customer_message,
@@ -70,6 +73,7 @@ from app.services.userbot.outbound_guard import (
     release_customer_message,
     sanitize_history,
     sanitize_model_context,
+    safe_fallback,
     send_customer_message,
     support_handoff,
     guard_enabled,
@@ -319,7 +323,7 @@ def _build_model_messages(
     limit: int,
 ) -> list[dict]:
     """Build a bounded, ordered chat-completions payload for one conversation."""
-    previous = history[-limit:] if limit > 0 else []
+    previous = history[-(limit - 1):] if limit > 1 else []
     return previous + [{"role": "user", "content": current_text}]
 
 
@@ -469,7 +473,7 @@ async def _handle_private_message(
             await record_suspicious_attempt(
                 user_id, text, "forwarded_or_prompt_injection", order_id, support_code=support_code
             )
-            await send_first_reply(SAFE_FALLBACK)
+            await send_first_reply(safe_fallback(language))
             return
         if receipt_event and is_prompt_injection(text):
             await record_suspicious_attempt(
@@ -507,7 +511,7 @@ async def _handle_private_message(
             await record_suspicious_attempt(
                 user_id, text, "sensitive_or_secret_input", order_id, support_code=support_code
             )
-            await send_first_reply(SAFE_FALLBACK)
+            await send_first_reply(safe_fallback(language))
             return
 
         # Screenshots are never OCR'd or passed to the model. Payment receipts
@@ -623,7 +627,10 @@ async def _handle_private_message(
             if quick_support_reply or order_status_reply or payment_problem_reply
             else get_payment_reply(text, language, None, history)
         )
-        payment_only = bool(payment_reply and is_payment_only_request(text, history))
+        payment_selection_confirmation = is_payment_selection_confirmation(text, history)
+        payment_only = bool(
+            payment_reply and is_payment_only_request(text, history)
+        ) or payment_selection_confirmation
         payment_address_sent = bool(payment_reply and "<code>" in payment_reply)
         direct_reply = (
             None if quick_support_reply else (
@@ -644,6 +651,13 @@ async def _handle_private_message(
                 support_code=support_code,
             )
         elif payment_reply and is_purchase_intent(text):
+            order_state = update_order_state(
+                customer,
+                "payment_method_selection",
+                plan=selected_plan,
+                support_code=support_code,
+            )
+        elif payment_selection_confirmation:
             order_state = update_order_state(
                 customer,
                 "payment_method_selection",
@@ -680,14 +694,18 @@ async def _handle_private_message(
 
         # Deterministic answers stay available; pause or throttle model calls.
         if not direct_reply and not await guard_enabled():
+            logger.warning("customer_ai_reply_paused", user_id=user_id, language=language)
             await notify_admins_once(
                 user_id, text, "guard_paused", order_id, support_code=support_code
             )
-            await send_first_reply(support_handoff(language))
+            await send_first_reply(ai_paused_reply(language))
             return
         if not direct_reply and not await claim_ai_reply_slot(user_id):
-            logger.info("customer_ai_cooldown", user_id=user_id)
-            await session.commit()
+            logger.info("customer_ai_reply_throttled", user_id=user_id, language=language)
+            await _send_fixed_reply(
+                session, conv.id, event, user_id, ai_throttled_reply(language),
+                reply_deadline, order_id,
+            )
             return
 
         # Use only notes that existed before this message's AI classification.
@@ -874,7 +892,11 @@ async def _handle_private_message(
                         )
         except Exception as ai_err:
             logger.error("ai_failed_using_fallback", user_id=user_id, error=str(ai_err))
-            reply = _fallback_reply(language, user_id, text)
+            reply = (
+                payment_selection_clarification(language)
+                if payment_selection_confirmation
+                else _fallback_reply(language, user_id, text)
+            )
             reply_is_ai = False
 
         if not payment_reply or payment_addendum:
@@ -885,12 +907,20 @@ async def _handle_private_message(
                     language=language,
                     payment_allowed=False,
                 )
-                reply = _fallback_reply(language, user_id, text)
+                reply = (
+                    payment_selection_clarification(language)
+                    if payment_selection_confirmation
+                    else _fallback_reply(language, user_id, text)
+                )
                 reply_is_ai = False
 
         if reply_is_ai:
             reply = await filter_ai_outbound(
-                user_id, reply, order_id, support_code=support_code
+                user_id,
+                reply,
+                order_id,
+                language=language,
+                support_code=support_code,
             )
 
         if announce_support_code:

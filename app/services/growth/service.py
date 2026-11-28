@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import html
 import random
@@ -17,7 +16,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal
 from app.models.channel import TelegramChannel
-from app.models.growth import GrowthEntry, GrowthRound, GrowthWinner
+from app.models.growth import GrowthEntry, GrowthRound, GrowthSchedulerState, GrowthWinner
 
 logger = get_logger(__name__)
 
@@ -39,10 +38,6 @@ _TEXT_STOP_WORDS = {
     "have", "into", "just", "more", "only", "that", "their", "them", "then",
     "there", "these", "they", "this", "those", "through", "with", "your",
 }
-_scheduler_lock = asyncio.Lock()
-_last_scheduler_skip_by_reason: dict[str, str] = {}
-
-
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -485,6 +480,13 @@ async def cancel_growth_round(bot=None) -> dict:
         round_obj.is_active = False
         round_obj.status_updated_at = now
         round_obj.last_error = "Cancelled manually by an administrator."
+        scheduler_state = await session.get(
+            GrowthSchedulerState, 1, with_for_update=True
+        )
+        if scheduler_state:
+            scheduler_state.last_round_started_at = round_obj.started_at
+            scheduler_state.current_phase = "cancelled"
+            scheduler_state.next_round_at = round_obj.next_round_at
         count = await session.scalar(
             select(func.count(GrowthEntry.id)).where(
                 GrowthEntry.round_id == round_obj.id,
@@ -692,48 +694,7 @@ async def advance_growth_schedule(now: datetime | None = None) -> dict:
     return await advance(now)
 
 
-async def _log_scheduler_skip_once(result: dict) -> None:
-    reason = result.get("status")
-    if reason not in {
-        "bot_unavailable",
-        "no_channels",
-        "admin_bot_unavailable",
-        "generation_failed",
-        "publish_failed",
-    }:
-        return
-    async with AsyncSessionLocal() as session:
-        latest = await session.scalar(
-            select(GrowthRound).order_by(GrowthRound.started_at.desc()).limit(1)
-        )
-        scheduled_at = latest.next_round_at.isoformat() if latest else "initial"
-    if _last_scheduler_skip_by_reason.get(reason) == scheduled_at:
-        return
-    _last_scheduler_skip_by_reason[reason] = scheduled_at
-    logger.warning(
-        "growth_round_scheduler_skipped",
-        reason=reason,
-        scheduled_at=scheduled_at,
-    )
-
-
 async def run_growth_challenge_scheduler() -> None:
     from app.services.growth.publishing import run_growth_challenge_scheduler as run
+
     await run()
-async def run_growth_challenge_scheduler() -> None:
-    logger.info(
-        "growth_challenge_scheduler_started",
-        round_hours=ROUND_HOURS,
-        entries_hours=ENTRY_HOURS,
-        review_hours=REVIEW_HOURS,
-    )
-    while True:
-        try:
-            async with _scheduler_lock:
-                result = await advance_growth_schedule()
-                await _log_scheduler_skip_once(result)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.exception("growth_challenge_scheduler_failed", error=str(exc)[:240])
-        await asyncio.sleep(30)

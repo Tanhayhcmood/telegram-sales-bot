@@ -18,6 +18,17 @@ _PERSIAN_EXCLUSIVE = set("پچژگکی‌")
 _PERSIAN_WORD_HINTS = (
     "سلام",
     "درود",
+    "بله",
+    "آره",
+    "اره",
+    "با ما",
+    "باشه",
+    "حتما",
+    "حتماً",
+    "درسته",
+    "اوکی",
+    "نه",
+    "خیر",
     "سرور",
     "پرداخت",
     "واریز",
@@ -34,6 +45,11 @@ _PERSIAN_WORD_HINTS = (
     "لطفا",
     "لطفاً",
 )
+
+_LANGUAGE_NEUTRAL_REPLIES = {
+    "yes", "yep", "yeah", "ok", "okay", "sure", "right", "correct", "fine",
+    "no", "nope", "1", "2", "3",
+}
 
 
 def normalize_language_code(code: str | None) -> str:
@@ -63,14 +79,6 @@ def _contains_letters(text: str) -> bool:
     return any(character.isalpha() for character in text)
 
 
-def _has_dominant_persian_script(text: str) -> bool:
-    letters = [character for character in text if character.isalpha()]
-    if not letters:
-        return False
-    persian_script_letters = sum("\u0600" <= character <= "\u06ff" for character in letters)
-    return persian_script_letters / len(letters) >= 0.7
-
-
 async def detect_language(text: str, fallback_language: str | None = None) -> str:
     """Return the message language, preserving context for language-neutral replies.
 
@@ -81,8 +89,11 @@ async def detect_language(text: str, fallback_language: str | None = None) -> st
     text = (text or "").strip()
     if not text:
         return normalize_language_code(fallback_language)
-    if _looks_persian(text) or _has_dominant_persian_script(text):
+    if _looks_persian(text):
         return "fa"
+    normalized = _normalized_short_text(text)
+    if normalized in _LANGUAGE_NEUTRAL_REPLIES:
+        return normalize_language_code(fallback_language)
     if not _contains_letters(text):
         return normalize_language_code(fallback_language)
     return DEFAULT_LANGUAGE

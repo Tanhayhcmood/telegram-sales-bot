@@ -1,9 +1,12 @@
 from app.services.userbot.outbound_guard import (
     SAFE_FALLBACK,
+    SAFE_FALLBACK_FA,
+    ai_paused_reply,
     filter_outbound_text,
     is_free_server_request,
     is_prompt_injection,
     outbound_reason,
+    safe_fallback,
 )
 from app.services.sales.delivery import delivery_gate
 
@@ -43,6 +46,12 @@ def test_long_random_tokens_are_blocked():
 def test_safe_general_sales_answer_passes():
     text = "POWER is a good fit for several bots; it costs $20/month."
     assert filter_outbound_text(text) == text
+
+
+def test_safe_fallbacks_are_localized_and_do_not_claim_an_unverified_handoff():
+    assert safe_fallback("fa") == SAFE_FALLBACK_FA
+    assert "passed this to our team" not in SAFE_FALLBACK
+    assert "موقتاً متوقف" in ai_paused_reply("fa")
 
 
 def test_prompt_injection_is_detected():

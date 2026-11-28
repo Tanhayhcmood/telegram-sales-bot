@@ -150,11 +150,37 @@ _PAYMENT_SELECTION_CUES = (
     "کدوم رمزارز", "کدام رمزارز", "کدوم ارز", "کدام ارز", "کدوم شبکه", "کدام شبکه",
     "which cryptocurrency", "which crypto", "which currency", "which network", "which usdt network",
 )
+_SHORT_AFFIRMATIONS = {
+    "yes", "yep", "yeah", "sure", "ok", "okay", "right", "correct",
+    "بله", "آره", "اره", "باشه", "حتما", "حتماً", "درسته", "اوکی",
+}
 _NON_PAYMENT_QUESTION_HINTS = (
     "قیمت", "هزینه", "تعرفه", "چنده", "چقدره", "تخفیف", "مشخصات", "چند هسته", "هسته", "رم",
     "قیمتش", "قیمت پلن", "price", "cost", "how much", "discount", "spec", "specs", "specification",
     "cpu", "ram", "ssd", "cores", "delivery", "activation", "activate", "how long", "when will",
 )
+
+
+def is_payment_selection_confirmation(
+    text: str,
+    history: list[dict] | None = None,
+) -> bool:
+    """Recognize a brief yes only when the assistant just asked for a payment choice."""
+    normalized = _normalize(text)
+    last_assistant = next(
+        (message.get("content", "") for message in reversed(history or []) if message.get("role") == "assistant"),
+        "",
+    )
+    return normalized in _SHORT_AFFIRMATIONS and _has_any(
+        _normalize(last_assistant), _PAYMENT_SELECTION_CUES
+    )
+
+
+def payment_selection_clarification(language: str) -> str:
+    """Safe recovery copy when AI cannot interpret a confirmation in checkout."""
+    if language == "fa":
+        return "حتماً؛ فقط بگو برای پرداخت کدام ارز و شبکه را انتخاب می‌کنی؟"
+    return "Sure — which currency and network would you like to use?"
 
 
 def _unsupported_currency(text: str) -> str | None:

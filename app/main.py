@@ -206,8 +206,11 @@ async def _background_init() -> None:
 
     public_token = (settings.public_bot_token or "").strip()
     growth_token = os.environ.get("GROWTH_BOT_TOKEN", "").strip()
-    _shared_bot_mode = bool(public_token or growth_token) and (
-        not public_token or not growth_token or public_token == growth_token
+    # A missing public token must never make the public bot fall back to the
+    # dedicated Growth credential. With only the public token configured, both
+    # flows may share that token; otherwise growth runs independently.
+    _shared_bot_mode = bool(public_token) and (
+        not growth_token or public_token == growth_token
     )
     if _shared_bot_mode:
         try:
@@ -227,6 +230,8 @@ async def _background_init() -> None:
             await _timed(setup_growth_bot(), "growth_bot", 30.0)
         except Exception as e:
             _startup_errors.append(f"growth_bot: {e}")
+
+    await _timed(_log_growth_startup_state(), "growth_startup_state", 10.0)
 
     try:
         # The legacy quiz API and manual /challenge command remain available.
@@ -261,6 +266,73 @@ async def _setup_admin_bot() -> None:
     except Exception as e:
         _startup_errors.append(f"admin_bot: {e}")
         raise
+
+
+async def _log_growth_startup_state() -> None:
+    from sqlalchemy import select
+
+    from app.db.session import AsyncSessionLocal
+    from app.models.growth import GrowthRound, GrowthSchedulerState
+    from app.services.challenges.public_bot import (
+        get_public_bot_username,
+        growth_bot_shares_public_token,
+    )
+    from app.services.growth.bot import get_growth_bot_username
+
+    base = (
+        os.environ.get("WEBHOOK_BASE_URL")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or ""
+    ).rstrip("/")
+    async with AsyncSessionLocal() as session:
+        state = await session.get(GrowthSchedulerState, 1)
+        latest = await session.scalar(
+            select(GrowthRound).order_by(GrowthRound.started_at.desc()).limit(1)
+        )
+    last_round_at = (
+        state.last_round_started_at if state and state.last_round_started_at
+        else latest.started_at if latest else None
+    )
+    next_round_at = (
+        state.next_round_at if state and state.next_round_at
+        else latest.next_round_at if latest else None
+    )
+    public_url = f"{base}/tg-api/public-bot/webhook" if base else None
+    growth_url = (
+        public_url
+        if growth_bot_shares_public_token()
+        else f"{base}/tg-api/growth-bot/webhook" if base else None
+    )
+    admin_url = f"{base}/tg-api/admin-bot/webhook" if base else None
+    bots = [
+        ("public_bot", get_public_bot_username(), public_url),
+        ("growth_bot", get_growth_bot_username(), growth_url),
+    ]
+    try:
+        from app.services.admin_bot.bot import get_bot
+
+        admin_bot = get_bot()
+        admin_username = (await admin_bot.get_me()).username if admin_bot else None
+    except Exception:
+        admin_username = None
+    bots.append(("admin_bot", admin_username, admin_url))
+    for bot_name, username, webhook_url in bots:
+        logger.info(
+            "telegram_bot_startup_state",
+            bot=bot_name,
+            bot_username=username or "unknown",
+            next_round_at=next_round_at.isoformat() if next_round_at else None,
+            last_round_at=last_round_at.isoformat() if last_round_at else None,
+            webhook_url=webhook_url,
+            growth_phase=state.current_phase if state else "unknown",
+        )
+    logger.info(
+        "growth_scheduler_persisted_state",
+        next_round_at=next_round_at.isoformat() if next_round_at else None,
+        last_round_at=last_round_at.isoformat() if last_round_at else None,
+        phase=state.current_phase if state else "unknown",
+        tokens_shared=growth_bot_shares_public_token(),
+    )
 
 
 @asynccontextmanager
@@ -394,7 +466,15 @@ if _FULL_MODE:
             request: Request,
             secret_header: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
         ):
-            from app.services.growth.bot import process_update, verify_growth_webhook_secret
+            from app.services.growth.bot import (
+                is_shared_with_public,
+                process_update,
+                verify_growth_webhook_secret,
+            )
+            if is_shared_with_public():
+                # A shared token is handled once by the combined dispatcher at
+                # /tg-api/public-bot/webhook.
+                return {"ok": True}
             if not verify_growth_webhook_secret(secret_header):
                 raise HTTPException(status_code=401, detail="Invalid Telegram webhook secret")
             try:

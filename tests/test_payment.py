@@ -6,6 +6,8 @@ from app.services.sales.payment import (
     SUPPORTED_ASSETS_FA,
     get_payment_reply,
     get_requested_payment_method,
+    is_payment_selection_confirmation,
+    payment_selection_clarification,
     is_payment_only_request,
     split_payment_message,
 )
@@ -84,6 +86,19 @@ class PaymentTests(unittest.TestCase):
         self.assertIsNotNone(reply)
         self.assertIn(PAYMENT_ADDRESSES["ETH"], reply)
         self.assertEqual(reply.count("<code>"), 1)
+
+    def test_short_confirmation_only_continues_an_active_payment_selection(self):
+        history = [
+            {"role": "assistant", "content": "کدام شبکه را برای پرداخت انتخاب می‌کنی؟"}
+        ]
+        self.assertTrue(is_payment_selection_confirmation("بله", history))
+        self.assertTrue(is_payment_selection_confirmation("yes", [
+            {"role": "assistant", "content": "Which currency and network would you like?"}
+        ]))
+        self.assertFalse(is_payment_selection_confirmation("بله", []))
+        self.assertFalse(is_payment_selection_confirmation("بله، ممنون", history))
+        self.assertIn("کدام ارز و شبکه", payment_selection_clarification("fa"))
+        self.assertIn("which currency and network", payment_selection_clarification("en"))
 
     def test_pay_command_returns_full_fixed_list(self):
         self.assertEqual(get_payment_reply("/pay", "fa"), PAYMENT_MESSAGE)

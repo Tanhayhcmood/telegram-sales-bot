@@ -5,7 +5,6 @@ import os
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -39,6 +38,7 @@ _bot: Bot | None = None
 _dispatcher: Dispatcher | None = None
 _username: str | None = None
 _polling_task: asyncio.Task | None = None
+_growth_router_included = False
 
 
 def get_public_bot_username() -> str | None:
@@ -49,16 +49,30 @@ def get_public_bot() -> Bot | None:
     return _bot
 
 
-async def _set_webhook_if_needed(bot: Bot, url: str, **kwargs) -> None:
-    if (await bot.get_webhook_info()).url == url:
-        return
-    try:
-        await bot.set_webhook(url=url, **kwargs)
-    except TelegramRetryAfter as exc:
-        await asyncio.sleep(exc.retry_after)
-        if (await bot.get_webhook_info()).url == url:
-            return
-        await bot.set_webhook(url=url, **kwargs)
+def get_public_dispatcher() -> Dispatcher | None:
+    return _dispatcher
+
+
+def growth_bot_shares_public_token() -> bool:
+    public_token = (settings.public_bot_token or "").strip()
+    growth_token = os.environ.get("GROWTH_BOT_TOKEN", "").strip()
+    return bool(
+        public_token
+        and (not growth_token or public_token == growth_token)
+    )
+
+
+def include_growth_router_for_shared_token() -> bool:
+    """Attach Growth handlers to the public dispatcher when both tokens match."""
+    global _growth_router_included
+    if not growth_bot_shares_public_token() or _dispatcher is None:
+        return False
+    if not _growth_router_included:
+        from app.services.growth.public_handlers import router as growth_router
+
+        _dispatcher.include_router(growth_router)
+        _growth_router_included = True
+    return True
 
 
 # ── keyboard helpers ───────────────────────────────────────────────────────
@@ -730,16 +744,14 @@ async def setup_shared_bots() -> None:
     """Start public and growth flows on one bot when they share a token."""
     global _bot, _dispatcher, _username, _polling_task
     public_token = (settings.public_bot_token or "").strip()
-    growth_token = os.environ.get("GROWTH_BOT_TOKEN", "").strip()
-    token = public_token or growth_token
-    if not token:
+    if not public_token:
         for bot_name in ("public_bot", "growth_bot"):
             logger.info("bot_startup", bot=bot_name, username=None,
                         webhook_url=None, shared_token=False)
         return
 
     _bot = Bot(
-        token=token,
+        token=public_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     _dispatcher = Dispatcher(storage=MemoryStorage())
@@ -762,15 +774,20 @@ async def setup_shared_bots() -> None:
     if base:
         candidate_url = base.rstrip("/") + "/tg-api/public-bot/webhook"
         try:
-            await _set_webhook_if_needed(
+            from app.services.telegram_webhooks import ensure_telegram_webhook
+
+            configured = await ensure_telegram_webhook(
                 _bot,
-                candidate_url,
-                drop_pending_updates=False,
+                url=candidate_url,
+                owner_username=_username,
                 allowed_updates=["message", "callback_query", "chat_member"],
             )
+            if not configured:
+                raise RuntimeError("Shared public bot webhook setup was skipped")
             webhook_url = candidate_url
         except Exception as exc:
-            logger.error("shared_bot_webhook_failed_falling_back_polling", exception_type=type(exc).__name__)
+            logger.error("shared_bot_webhook_setup_failed", exception_type=type(exc).__name__)
+            return
 
     if webhook_url is None:
         try:
@@ -785,8 +802,7 @@ async def setup_shared_bots() -> None:
 
 
 async def setup_public_bot() -> None:
-    global _bot, _dispatcher, _username, _polling_task
-    # Deliberately use only TELEGRAM_PUBLIC_BOT_TOKEN via settings.public_bot_token.
+    global _bot, _dispatcher, _username, _polling_task, _growth_router_included
     public_token = (settings.public_bot_token or "").strip()
     if not public_token:
         logger.warning("public_bot_token_not_set")
@@ -797,26 +813,44 @@ async def setup_public_bot() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     _dispatcher = Dispatcher(storage=MemoryStorage())
+    if growth_bot_shares_public_token():
+        from app.services.growth.public_handlers import router as growth_router
+
+        _dispatcher.include_router(growth_router)
+        _growth_router_included = True
+        logger.info(
+            "public_growth_dispatcher_shared",
+            bot_username=_username or "pending_identity",
+        )
     _dispatcher.include_router(router)
     try:
         me = await _bot.get_me()
         _username = me.username
+        logger.info("public_bot_identity", bot_username=_username or "unknown")
     except Exception as exc:
         logger.error("public_bot_identity_failed", error=str(exc))
     base = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     if base:
         url = base.rstrip("/") + "/tg-api/public-bot/webhook"
         try:
-            await _set_webhook_if_needed(
+            from app.services.telegram_webhooks import ensure_telegram_webhook
+
+            configured = await ensure_telegram_webhook(
                 _bot,
-                url,
-                drop_pending_updates=False,
+                url=url,
+                owner_username=_username,
                 allowed_updates=["message", "callback_query", "chat_member"],
             )
+            if not configured:
+                raise RuntimeError("Public bot token is already assigned to a different webhook URL")
             logger.info("bot_startup", bot="public_bot", username=_username, webhook_url=url, shared_token=False)
             return
         except Exception as exc:
-            logger.error("public_bot_webhook_failed_falling_back_polling", error=str(exc))
+            # Do not delete a possibly valid webhook or start polling when a
+            # webhook URL is configured. A token can have only one update
+            # consumer, so that fallback could silently steal its updates.
+            logger.error("public_bot_webhook_setup_failed", error=str(exc))
+            return
     try:
         await _bot.delete_webhook(drop_pending_updates=False)
     except Exception as exc:

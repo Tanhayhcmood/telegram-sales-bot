@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,6 +26,7 @@ class GrowthRound(Base, TimestampMixin):
     challenge_text: Mapped[str] = mapped_column(Text, nullable=False)
     challenge_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     challenge_angle: Mapped[str] = mapped_column(String(180), nullable=False, default="")
+    challenge_signature: Mapped[str | None] = mapped_column(String(240), nullable=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     channel_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
@@ -38,6 +39,23 @@ class GrowthRound(Base, TimestampMixin):
     final_outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)
     announcement_sent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class GrowthSchedulerState(Base, TimestampMixin):
+    """Durable scheduler cursor; one row records the latest phase and due time."""
+
+    __tablename__ = "growth_scheduler_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    last_round_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    current_phase: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="idle"
+    )
+    next_round_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class GrowthEntry(Base, TimestampMixin):

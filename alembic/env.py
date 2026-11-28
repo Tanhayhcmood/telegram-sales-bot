@@ -20,6 +20,7 @@ from app.models import (  # noqa: F401
     proxy,
     challenge,
     public_user,
+    growth,
 )
 
 config = context.config

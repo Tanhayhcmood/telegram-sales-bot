@@ -25,6 +25,8 @@ services:
         sync: false
       - key: TELEGRAM_PUBLIC_BOT_TOKEN
         sync: false
+      - key: GROWTH_BOT_TOKEN
+        sync: false
       - key: PUBLIC_BOT_USERNAME
         sync: false
       - key: FORCE_SUBSCRIPTION_ENABLED

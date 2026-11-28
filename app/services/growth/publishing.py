@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal
 from app.models.channel import TelegramChannel
-from app.models.growth import GrowthEntry, GrowthRound, GrowthWinner
+from app.models.growth import GrowthEntry, GrowthRound, GrowthSchedulerState, GrowthWinner
 from app.services.growth.bot import get_growth_bot, get_growth_bot_username
 
 logger = get_logger(__name__)
@@ -135,8 +135,7 @@ async def _sister_line(bot, channels: list[str], index: int) -> str:
         username = getattr(chat, "username", None)
         if username:
             return f"More VPS tips: https://t.me/{username}"
-        title = getattr(chat, "title", None)
-        return f"Explore our sister channel: {title}." if title else "Explore our sister channel for more VPS tips."
+        return "Explore our sister channel for more VPS tips."
     except Exception:
         return "Explore our sister channel for more VPS tips."
 
@@ -149,6 +148,87 @@ async def _retry_once(operation, *, channel_id: str, step: str):
                        retry_after=exc.retry_after)
         await asyncio.sleep(max(0, exc.retry_after))
         return await operation()
+
+
+def _markup_snapshot(markup: InlineKeyboardMarkup | None) -> dict | None:
+    if markup is None:
+        return None
+    return markup.model_dump(mode="json", exclude_none=True)
+
+
+def _render_matches(
+    caption: str,
+    markup_snapshot: dict | None,
+    previous_caption: str | None,
+    previous_markup: dict | None,
+) -> bool:
+    return caption == previous_caption and markup_snapshot == previous_markup
+
+
+async def _edit_caption_if_changed(
+    bot,
+    *,
+    channel_id: str,
+    message_id: int,
+    caption: str,
+    markup: InlineKeyboardMarkup | None,
+    previous_caption: str | None,
+    previous_markup: dict | None,
+    step: str = "edit",
+) -> None:
+    markup_snapshot = _markup_snapshot(markup)
+    if _render_matches(caption, markup_snapshot, previous_caption, previous_markup):
+        logger.info(
+            "growth_channel_edit_skipped_unchanged",
+            channel_id=str(channel_id),
+            message_id=message_id,
+            step=step,
+        )
+        return
+    try:
+        await _retry_once(
+            lambda: bot.edit_message_caption(
+                chat_id=channel_id,
+                message_id=message_id,
+                caption=caption,
+                parse_mode=None,
+                reply_markup=markup,
+            ),
+            channel_id=channel_id,
+            step=step,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+        logger.info(
+            "growth_channel_edit_noop",
+            channel_id=str(channel_id),
+            message_id=message_id,
+            step=step,
+        )
+
+
+async def _persist_post_snapshots(round_id: str, posts: list[dict]) -> None:
+    import uuid
+
+    async with AsyncSessionLocal() as session:
+        round_obj = await session.scalar(
+            select(GrowthRound)
+            .where(GrowthRound.id == uuid.UUID(str(round_id)))
+            .with_for_update()
+        )
+        if round_obj:
+            round_obj.published_messages = list(posts)
+            await session.commit()
+
+
+async def _get_scheduler_state(session) -> GrowthSchedulerState:
+    state = await session.get(GrowthSchedulerState, 1, with_for_update=True)
+    if state is None:
+        state = GrowthSchedulerState(id=1, current_phase="idle")
+        session.add(state)
+        await session.flush()
+    return state
 
 
 def _is_permanent(exc: Exception) -> bool:
@@ -208,6 +288,7 @@ async def _publish_channel(bot, channel_id: str, round_obj: GrowthRound, entries
     sister = await _sister_line(bot, channels, index)
     caption = _caption(round_obj, entries, _now(), username, sister)
     markup = _round_keyboard(round_obj, username, join_url)
+    markup_snapshot = _markup_snapshot(markup)
     banner = Path(__file__).resolve().parents[2] / "assets" / "challenge_banner.jpg"
     message = None
     try:
@@ -216,7 +297,12 @@ async def _publish_channel(bot, channel_id: str, round_obj: GrowthRound, entries
                                    caption=caption, parse_mode=None, reply_markup=markup),
             channel_id=channel_id, step="send",
         )
-        record = {"chat_id": str(channel_id), "message_id": int(message.message_id)}
+        record = {
+            "chat_id": str(channel_id),
+            "message_id": int(message.message_id),
+            "caption": caption,
+            "reply_markup": markup_snapshot,
+        }
         await _record_channel_status(channel_id, "published", "send")
     except Exception as exc:
         permanent = _is_permanent(exc)
@@ -230,11 +316,17 @@ async def _publish_channel(bot, channel_id: str, round_obj: GrowthRound, entries
     record["sister"] = sister
     try:
         edited = _caption(round_obj, entries, _now(), username, sister)
-        await _retry_once(
-            lambda: bot.edit_message_caption(chat_id=channel_id, message_id=record["message_id"],
-                                            caption=edited, parse_mode=None, reply_markup=markup),
-            channel_id=channel_id, step="edit",
+        await _edit_caption_if_changed(
+            bot,
+            channel_id=channel_id,
+            message_id=record["message_id"],
+            caption=edited,
+            markup=markup,
+            previous_caption=caption,
+            previous_markup=markup_snapshot,
         )
+        record["caption"] = edited
+        record["reply_markup"] = markup_snapshot
         await _record_channel_status(channel_id, "published", "edit")
     except Exception as exc:
         permanent = _is_permanent(exc)
@@ -287,26 +379,37 @@ async def start_growth_round(bot=None, now: datetime | None = None) -> dict:
         async with AsyncSessionLocal() as session:
             active = await session.scalar(select(GrowthRound).where(GrowthRound.is_active.is_(True))
                                           .with_for_update())
-            if active and active.started_at >= now - timedelta(minutes=20):
-                return {"status": "active", "round_id": str(active.id)}
             if active:
-                active.status = "publish_failed"
-                active.is_active = False
-                await session.commit()
+                return {"status": "active", "round_id": str(active.id)}
             channels = await _target_channels(session)
             if not channels:
                 return {"status": "no_channels"}
             previous = await session.scalar(select(GrowthRound).order_by(GrowthRound.started_at.desc()).limit(1))
             previous_type = previous.challenge_type if previous else None
             previous_posts = list(previous.published_messages or []) if previous else []
-            history_rows = await session.execute(select(GrowthRound.challenge_text)
-                                                 .order_by(GrowthRound.started_at.desc()).limit(60))
-            history = [row[0] for row in history_rows.all() if row[0]]
+            history_rows = await session.execute(
+                select(
+                    GrowthRound.challenge_signature,
+                    GrowthRound.challenge_type,
+                    GrowthRound.challenge_angle,
+                    GrowthRound.challenge_text,
+                )
+                .order_by(GrowthRound.started_at.desc())
+                .limit(16)
+            )
+            history = []
+            for signature, old_type, old_angle, old_text in history_rows.all():
+                if signature:
+                    history.append(signature)
+                else:
+                    from app.services.growth.content import make_challenge_signature
+                    history.append(make_challenge_signature(old_type, old_angle, old_text))
         challenge_type = _next_type(previous_type)
-        index = CHALLENGE_TYPES.index(challenge_type)
-        angles = ("a practical group-sharing moment", "a personal invitation", "a useful status update",
-                  "a quick VPS knowledge check")
-        angle = angles[index]
+        from app.services.growth.content import (
+            make_challenge_signature,
+            select_challenge_angle,
+        )
+        angle = select_challenge_angle(challenge_type, history)
         sister = await _sister_line(bot, channels, 0)
         username = get_growth_bot_username()
         try:
@@ -315,16 +418,22 @@ async def start_growth_round(bot=None, now: datetime | None = None) -> dict:
             logger.error("growth_challenge_generation_failed", challenge_type=challenge_type,
                          exception_type=type(exc).__name__, message=str(exc)[:200])
             return {"status": "generation_failed"}
+        challenge_signature = make_challenge_signature(challenge_type, angle, text)
+        next_round_at = now + timedelta(hours=ROUND_HOURS)
         round_obj = GrowthRound(
             challenge_type=challenge_type, challenge_text=text, challenge_hash=_hash_text(text),
+            challenge_angle=angle, challenge_signature=challenge_signature,
             status="draft", is_active=True, channel_ids=channels, published_messages=[],
             started_at=now, entries_close_at=now + timedelta(hours=ENTRY_HOURS),
             review_ends_at=now + timedelta(hours=ROUND_HOURS),
-            next_round_at=now + timedelta(hours=ROUND_HOURS), status_updated_at=now,
+            next_round_at=next_round_at, status_updated_at=now,
         )
-        setattr(round_obj, "challenge_angle", angle)
         async with AsyncSessionLocal() as session:
+            scheduler_state = await _get_scheduler_state(session)
             session.add(round_obj)
+            scheduler_state.last_round_started_at = now
+            scheduler_state.current_phase = "publishing"
+            scheduler_state.next_round_at = next_round_at
             try:
                 await session.commit()
             except IntegrityError:
@@ -338,6 +447,7 @@ async def start_growth_round(bot=None, now: datetime | None = None) -> dict:
                     published.append(record)
                     round_obj.published_messages = list(published)
                     round_obj.status = "open"
+                    scheduler_state.current_phase = "open"
                     await session.commit()
                 if result:
                     failures.append(result)
@@ -346,10 +456,21 @@ async def start_growth_round(bot=None, now: datetime | None = None) -> dict:
             round_obj.status = "open" if published else "publish_failed"
             round_obj.is_active = bool(published)
             round_obj.last_error = "; ".join(x["reason"] for x in permanent)[:1000] or None
+            scheduler_state.current_phase = round_obj.status
             await session.commit()
         await _admin_channel_summary(str(round_obj.id), permanent)
         logger.info("growth_round_published", round_id=str(round_obj.id), challenge_type=challenge_type,
                     published=len(published), total=len(channels))
+        if published:
+            logger.info(
+                "round_started",
+                round_id=str(round_obj.id),
+                started_at=now.isoformat(),
+                challenge_type=challenge_type,
+                published=len(published),
+                total=len(channels),
+                next_round_at=next_round_at.isoformat(),
+            )
         return {"status": "open" if published else "publish_failed", "round_id": str(round_obj.id),
                 "challenge_type": challenge_type, "published": len(published), "total": len(channels)}
 
@@ -400,6 +521,7 @@ async def refresh_growth_post(round_id: str | None = None) -> None:
         channels = list(round_obj.channel_ids or [])
         round_copy = round_obj
     leaders = await growth_leaderboard(str(round_copy.id))
+    snapshots_changed = False
     for post in posts:
         channel_id = str(post["chat_id"])
         sister = post.get("sister") or await _sister_line(bot, channels, channels.index(channel_id) if channel_id in channels else 0)
@@ -407,12 +529,31 @@ async def refresh_growth_post(round_id: str | None = None) -> None:
             markup = _round_keyboard(round_copy, get_growth_bot_username(), await _join_url(bot, channel_id))
             caption = _caption(round_copy, int(entries or 0) + sum(x["entries"] for x in leaders),
                                _now(), get_growth_bot_username(), sister, leaders)
-            await _retry_once(lambda: bot.edit_message_caption(
-                chat_id=channel_id, message_id=int(post["message_id"]), caption=caption,
-                parse_mode=None, reply_markup=markup), channel_id=channel_id, step="edit")
+            markup_snapshot = _markup_snapshot(markup)
+            await _edit_caption_if_changed(
+                bot,
+                channel_id=channel_id,
+                message_id=int(post["message_id"]),
+                caption=caption,
+                markup=markup,
+                previous_caption=post.get("caption"),
+                previous_markup=post.get("reply_markup"),
+            )
+            if not _render_matches(
+                caption,
+                markup_snapshot,
+                post.get("caption"),
+                post.get("reply_markup"),
+            ):
+                post["caption"] = caption
+                post["reply_markup"] = markup_snapshot
+                post["sister"] = sister
+                snapshots_changed = True
         except Exception as exc:
             logger.error("growth_channel_publish_failed", channel_id=channel_id, step="edit",
                          exception_type=type(exc).__name__, message=str(exc)[:200])
+    if snapshots_changed:
+        await _persist_post_snapshots(str(round_copy.id), posts)
 
 
 async def _member_check(bot, user_id: int, channels: list[str]) -> bool:
@@ -467,18 +608,39 @@ async def _announce_winner(round_obj: GrowthRound, bot, winner: GrowthWinner | N
                     "A winner has been selected. The prize is a free RDP or VPS."
                     if winner else "No eligible winner this round.")
     success = 0
-    for post in round_obj.published_messages or []:
+    posts = list(round_obj.published_messages or [])
+    snapshots_changed = False
+    for post in posts:
+        caption = (
+            f"Prize: one free RDP or VPS.\n\n"
+            f"{round_obj.challenge_text[:650]}\n\n{announcement}"
+        )[:1024]
         try:
-            await bot.edit_message_caption(chat_id=post["chat_id"], message_id=int(post["message_id"]),
-                caption=f"Prize: one free RDP or VPS.\n\n{round_obj.challenge_text[:650]}\n\n{announcement}"[:1024],
-                parse_mode=None, reply_markup=None)
+            await _edit_caption_if_changed(
+                bot,
+                channel_id=str(post["chat_id"]),
+                message_id=int(post["message_id"]),
+                caption=caption,
+                markup=None,
+                previous_caption=post.get("caption"),
+                previous_markup=post.get("reply_markup"),
+                step="winner_announcement",
+            )
+            if not _render_matches(
+                caption,
+                None,
+                post.get("caption"),
+                post.get("reply_markup"),
+            ):
+                post["caption"] = caption
+                post["reply_markup"] = None
+                snapshots_changed = True
             success += 1
         except Exception as exc:
-            if "message is not modified" in str(exc).lower():
-                success += 1
-            else:
-                logger.warning("growth_winner_announcement_failed", channel_id=post.get("chat_id"),
-                               exception_type=type(exc).__name__, message=str(exc)[:160])
+            logger.warning("growth_winner_announcement_failed", channel_id=post.get("chat_id"),
+                           exception_type=type(exc).__name__, message=str(exc)[:160])
+    if snapshots_changed:
+        await _persist_post_snapshots(str(round_obj.id), posts)
     return success == len(round_obj.published_messages or []) and success > 0
 
 
@@ -496,6 +658,10 @@ async def finalize_growth_round(round_id: str, now: datetime | None = None) -> d
         if round_obj.status == "review" and now < round_obj.review_ends_at:
             return {"status": "not_due"}
         round_obj.status = "finalizing"
+        scheduler_state = await _get_scheduler_state(session)
+        scheduler_state.current_phase = "finalizing"
+        scheduler_state.last_round_started_at = round_obj.started_at
+        scheduler_state.next_round_at = round_obj.next_round_at
         await session.commit()
         channel_ids = list(round_obj.channel_ids or [])
         approved = (await session.execute(
@@ -553,9 +719,19 @@ async def finalize_growth_round(round_id: str, now: datetime | None = None) -> d
         current.status = current.final_outcome or "no_winner"
         current.is_active = False
         current.status_updated_at = _now()
-        current.next_round_at = now + timedelta(hours=ROUND_HOURS)
+        # The nine-hour interval is measured from the round start. The round
+        # itself already contains eight hours of entries plus one review hour.
+        current.next_round_at = current.started_at + timedelta(hours=ROUND_HOURS)
+        scheduler_state = await _get_scheduler_state(session)
+        scheduler_state.last_round_started_at = current.started_at
+        scheduler_state.current_phase = current.status
+        scheduler_state.next_round_at = current.next_round_at
         await session.commit()
     return {"status": round_copy.final_outcome or "no_winner", "round_id": str(round_uuid)}
+
+
+def _schedule_due(next_round_at: datetime | None, now: datetime) -> bool:
+    return next_round_at is None or next_round_at <= now
 
 
 async def advance_growth_schedule(now: datetime | None = None) -> dict:
@@ -563,52 +739,169 @@ async def advance_growth_schedule(now: datetime | None = None) -> dict:
     due = None
     refresh = None
     async with AsyncSessionLocal() as session:
+        scheduler_state = await _get_scheduler_state(session)
         active = await session.scalar(select(GrowthRound).where(GrowthRound.is_active.is_(True)).with_for_update())
+        latest = await session.scalar(
+            select(GrowthRound).order_by(GrowthRound.started_at.desc()).limit(1)
+        )
+        if latest and (
+            scheduler_state.last_round_started_at is None
+            or latest.started_at > scheduler_state.last_round_started_at
+        ):
+            scheduler_state.last_round_started_at = latest.started_at
+            scheduler_state.current_phase = latest.status
+            scheduler_state.next_round_at = latest.next_round_at
+
+        if active and active.status == "draft":
+            if now - active.started_at >= timedelta(minutes=20):
+                active.status = "publish_failed"
+                active.is_active = False
+                active.last_error = "Interrupted during channel publishing; a replacement round is due."
+                scheduler_state.current_phase = "publish_failed"
+                scheduler_state.next_round_at = now
+                await session.commit()
+                logger.warning(
+                    "round_skipped",
+                    reason="interrupted_publish_recovered",
+                    round_id=str(active.id),
+                    age_seconds=int((now - active.started_at).total_seconds()),
+                )
+                active = None
+            else:
+                scheduler_state.last_round_started_at = active.started_at
+                scheduler_state.current_phase = "publishing"
+                scheduler_state.next_round_at = active.next_round_at
+                await session.commit()
+                logger.info(
+                    "round_skipped",
+                    reason="round_publishing",
+                    round_id=str(active.id),
+                    phase="publishing",
+                    next_round_at=active.next_round_at.isoformat(),
+                )
+                return {"status": "publishing", "round_id": str(active.id)}
+
         if active:
             if active.status == "open" and now >= active.entries_close_at:
                 active.status = "review"
                 active.status_updated_at = now
                 refresh = str(active.id)
-                await session.commit()
-            elif active.status == "open" and (not active.status_updated_at or now-active.status_updated_at >= timedelta(minutes=5)):
+            elif active.status == "open" and (
+                not active.status_updated_at
+                or now - active.status_updated_at >= timedelta(minutes=5)
+            ):
                 active.status_updated_at = now
                 refresh = str(active.id)
-                await session.commit()
-            elif active.status == "review" and now >= active.review_ends_at:
+
+            if active.status == "review" and now >= active.review_ends_at:
                 due = str(active.id)
-            elif active.status in {"open", "review", "finalizing"}:
-                if active.status == "review" and (not active.status_updated_at or now-active.status_updated_at >= timedelta(minutes=5)):
+            elif active.status == "review" and (
+                not active.status_updated_at
+                or now - active.status_updated_at >= timedelta(minutes=5)
+            ):
+                if not refresh:
                     active.status_updated_at = now
                     refresh = str(active.id)
-                    await session.commit()
-                if active.status == "finalizing":
-                    due = str(active.id)
-                if not due:
-                    return {"status": active.status, "round_id": str(active.id)}
-        latest = await session.scalar(select(GrowthRound).order_by(GrowthRound.started_at.desc()).limit(1))
-        should_start = not active and (latest is None or latest.next_round_at <= now)
-        latest_id = str(latest.id) if latest else "initial"
+
+            if active.status == "finalizing":
+                due = str(active.id)
+
+            scheduler_state.last_round_started_at = active.started_at
+            scheduler_state.current_phase = (
+                "publishing" if active.status == "draft" else active.status
+            )
+            scheduler_state.next_round_at = active.next_round_at
+            await session.commit()
+            if not due:
+                logger.info(
+                    "round_skipped",
+                    reason="round_active",
+                    round_id=str(active.id),
+                    phase=active.status,
+                    next_round_at=active.next_round_at.isoformat(),
+                )
+                return {"status": active.status, "round_id": str(active.id)}
+        else:
+            next_round_at = (
+                scheduler_state.next_round_at
+                if scheduler_state.next_round_at is not None
+                else latest.next_round_at if latest else None
+            )
+            should_start = _schedule_due(next_round_at, now)
+            if should_start:
+                logger.info(
+                    "round_due",
+                    last_round_at=(
+                        scheduler_state.last_round_started_at.isoformat()
+                        if scheduler_state.last_round_started_at
+                        else None
+                    ),
+                    next_round_at=next_round_at.isoformat() if next_round_at else None,
+                    reason="initial" if latest is None else "schedule_elapsed",
+                )
+            else:
+                logger.info(
+                    "round_skipped",
+                    reason="not_due",
+                    phase=scheduler_state.current_phase,
+                    last_round_at=(
+                        scheduler_state.last_round_started_at.isoformat()
+                        if scheduler_state.last_round_started_at
+                        else None
+                    ),
+                    next_round_at=next_round_at.isoformat(),
+                )
+                return {"status": scheduler_state.current_phase, "round_id": str(latest.id) if latest else None}
+
     if refresh:
         await refresh_growth_post(refresh)
     if due:
-        return await finalize_growth_round(due, now)
-    if should_start:
-        result = await start_growth_round(now=now)
-        reason = result.get("status")
-        if reason in {"bot_unavailable", "no_channels", "generation_failed", "publish_failed"}:
-            if _last_skip.get(reason) != latest_id:
-                _last_skip[reason] = latest_id
-                logger.warning("growth_round_scheduler_skipped", reason=reason, round_id=latest_id)
+        result = await finalize_growth_round(due, now)
+        if result.get("status") in {"completed", "no_winner"}:
+            async with AsyncSessionLocal() as session:
+                state = await session.get(GrowthSchedulerState, 1)
+                next_round_at = state.next_round_at if state else None
+                last_round_at = state.last_round_started_at if state else None
+            logger.info(
+                "round_due",
+                reason="previous_round_completed",
+                last_round_at=last_round_at.isoformat() if last_round_at else None,
+                next_round_at=next_round_at.isoformat() if next_round_at else None,
+            )
+            result = await start_growth_round(now=now)
+            if result.get("status") != "open":
+                logger.warning(
+                    "round_skipped",
+                    reason=result.get("status", "start_failed"),
+                    next_round_at=next_round_at.isoformat() if next_round_at else None,
+                )
+        else:
+            logger.warning(
+                "round_skipped",
+                reason=result.get("status", "finalization_pending"),
+                round_id=due,
+            )
         return result
-    return {"status": latest.status if latest else "idle"}
+
+    result = await start_growth_round(now=now)
+    if result.get("status") != "open":
+        logger.warning(
+            "round_skipped",
+            reason=result.get("status", "start_failed"),
+        )
+    return result
 
 
 async def run_growth_challenge_scheduler() -> None:
-    logger.info("growth_challenge_scheduler_started", round_hours=ROUND_HOURS, entries_hours=ENTRY_HOURS)
+    logger.info(
+        "growth_challenge_scheduler_started",
+        round_hours=ROUND_HOURS,
+        entries_hours=ENTRY_HOURS,
+        review_hours=ROUND_HOURS - ENTRY_HOURS,
+    )
     while True:
         try:
-            async with _scheduler_lock:
-                await advance_growth_schedule()
+            await advance_growth_schedule()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
