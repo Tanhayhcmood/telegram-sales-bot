@@ -10,7 +10,6 @@ from app.services.ai.response_validation import validate_reply
 from app.services.ai.memory import (
     get_recent_messages,
     build_context_prompt,
-    get_customer_memory,
     upsert_memory,
     upsert_memory_bulk,
 )
@@ -58,7 +57,9 @@ from app.cache.redis_client import cache_get, cache_set
 from app.services.userbot.challenge_dm_guard import should_silence_challenge_dm
 from app.services.userbot.outbound_guard import (
     SAFE_FALLBACK,
+    claim_customer_message,
     claim_ai_reply_slot,
+    complete_customer_message,
     filter_ai_outbound,
     is_free_server_request,
     is_prompt_injection,
@@ -66,6 +67,7 @@ from app.services.userbot.outbound_guard import (
     notify_admins_once,
     outbound_reason,
     record_suspicious_attempt,
+    release_customer_message,
     sanitize_history,
     sanitize_model_context,
     send_customer_message,
@@ -339,18 +341,40 @@ async def handle_private_message(event, account_id: str):
     if not text.strip() and not has_media:
         return
 
+    message_id = getattr(event.message, "id", None)
     lock_key = (account_id, user_id)
     lock = _conversation_locks.setdefault(lock_key, asyncio.Lock())
     async with lock:
-        await _handle_private_message(
-            event,
+        if message_id is not None and not await claim_customer_message(
             account_id,
-            sender,
             user_id,
-            text,
-            reply_deadline=reply_deadline,
-            has_media=has_media,
-        )
+            message_id,
+        ):
+            logger.info(
+                "duplicate_customer_update_ignored",
+                user_id=user_id,
+                account_id=account_id,
+                telegram_message_id=message_id,
+            )
+            return
+        completed = False
+        try:
+            await _handle_private_message(
+                event,
+                account_id,
+                sender,
+                user_id,
+                text,
+                reply_deadline=reply_deadline,
+                has_media=has_media,
+            )
+            completed = True
+        finally:
+            if message_id is not None:
+                if completed:
+                    await complete_customer_message(account_id, user_id, message_id)
+                else:
+                    await release_customer_message(account_id, user_id, message_id)
 
 
 async def _handle_private_message(
@@ -666,6 +690,13 @@ async def _handle_private_message(
             await session.commit()
             return
 
+        # Use only notes that existed before this message's AI classification.
+        # The classifier's guesses are useful for lead tracking, but must not
+        # become "facts" that steer its own answer.
+        context_prompt = sanitize_model_context(
+            await build_context_prompt(session, customer, conv.id)
+        )
+
         # Deterministic answers should not wait for a second AI request. The
         # classifier still runs for normal messages, but a slow provider cannot
         # delay a known payment/support answer.
@@ -747,11 +778,10 @@ async def _handle_private_message(
         if classification.get("competitor_mentioned"):
             await upsert_memory(session, customer.id, "competitor", classification["competitor_mentioned"], confidence=1.0)
 
-        context_prompt = sanitize_model_context(await build_context_prompt(session, customer, conv.id))
-        known_facts = await get_customer_memory(session, customer.id)
         discovery_completed = any(
-            known_facts.get(key, {}).get("value")
-            for key in ("use_case", "budget_max", "budget_min", "team_size")
+            message.get("role") == "user"
+            and has_customer_context_hint(str(message.get("content") or ""))
+            for message in history_before_current
         )
 
         objection_hint = ""
@@ -785,17 +815,7 @@ async def _handle_private_message(
                 or has_customer_context_hint(text)
                 or bool(direct_reply)
             ),
-        )
-        system_prompt += (
-            "\n\nقواعد پاسخ‌دهی:\n"
-            "- اگر زبان گفتگو فارسی است، محاوره‌ای و در ۱ تا ۳ جمله پاسخ بده و فقط به آخرین پیام مشتری مربوط باش.\n"
-            "- فقط در پیام اول سلام کن.\n"
-            "- اگر مشتری گفت «گفتم که»، کوتاه عذرخواهی کن و بعد مستقیم پاسخ بده.\n"
-            "- اگر پرسید رباتی، صادقانه بگو دستیار هوشمند هستی.\n"
-            "- چیزی را که نمی‌دانی نساز.\n"
-            f"- پلن‌های قبلاً پیشنهادشده: {', '.join(suggested_plans) if suggested_plans else 'هیچ‌کدام'}.\n"
-            "- اگر مشتری کاربردش را قبلاً گفته، دوباره نپرس؛ اگر هنوز معلوم نیست، یک سؤال کوتاه بپرس.\n"
-            "- اگر مشتری پلن کوچک‌تر، ارزان‌تر یا پلن دیگری خواست، پلن بعدیِ مناسب را از فهرست پلن‌ها بده که با پلن‌های قبلی فرق داشته باشد؛ اگر پلن دیگری نیست صادقانه بگو."
+            previously_suggested_plans=suggested_plans,
         )
         checkout_prompt = get_checkout_context_prompt(order_state, language)
         full_system = f"{system_prompt}\n\n{context_prompt}\n\n{checkout_prompt}{objection_hint}"

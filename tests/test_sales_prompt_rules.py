@@ -34,6 +34,21 @@ class SalesPromptRulesTests(unittest.TestCase):
         self.assertIn("Do not ask what they need the server for", prompt)
         self.assertIn("Recommend the closest plan directly", prompt)
 
+    def test_saved_customer_notes_are_not_treated_as_confirmed_facts(self):
+        prompt = get_system_prompt("en")
+
+        self.assertIn("Saved Customer Notes are unverified clues", prompt)
+        self.assertIn("latest explicit message overrides any saved note", prompt)
+
+    def test_previously_suggested_plans_follow_the_customer_language(self):
+        english = get_system_prompt("en", previously_suggested_plans=["power", "unknown"])
+        persian = get_system_prompt("fa", previously_suggested_plans=["power"])
+
+        self.assertIn("Plans already suggested: POWER", english)
+        self.assertNotIn("پلن‌هایی که قبلاً پیشنهاد شده‌اند", english)
+        self.assertIn("پلن‌هایی که قبلاً پیشنهاد شده‌اند: POWER", persian)
+        self.assertNotIn("UNKNOWN", english)
+
     def test_language_policy_has_only_persian_and_english_modes(self):
         prompt = get_system_prompt("nl")
 

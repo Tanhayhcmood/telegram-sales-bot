@@ -114,7 +114,11 @@ async def build_context_prompt(
                 memory_lines.append(f"  - {key}: {val['value']}")
 
         if memory_lines:
-            parts.append("Known Customer Facts:\n" + "\n".join(memory_lines))
+            parts.append(
+                "Saved Customer Notes (unverified clues; prefer what the customer "
+                "explicitly said in the conversation):\n"
+                + "\n".join(memory_lines)
+            )
 
     if customer.purchase_history:
         parts.append(f"Purchase History: {json.dumps(customer.purchase_history)}")
