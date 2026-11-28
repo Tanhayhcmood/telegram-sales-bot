@@ -462,6 +462,7 @@ def get_system_prompt(
     discovery_completed: bool = False,
     direct_sales_question: bool = False,
     customer_provided_context: bool = False,
+    previously_suggested_plans: list[str] | None = None,
 ) -> str:
     """
     Build the single source-of-truth prompt for customer conversations.
@@ -526,6 +527,28 @@ def get_system_prompt(
         "«بالاتر از این چی دارید؟» or «ارزون‌تر چی دارید؟» must be answered directly. "
         "Do not ask «برای چه کاری می‌خوای؟»."
     )
+    valid_plans = {"ENTRY LEVEL", "POWER", "ELITE", "ULTRA"}
+    suggested_plans = list(
+        dict.fromkeys(
+            str(plan).strip().upper()
+            for plan in (previously_suggested_plans or [])
+            if str(plan).strip().upper() in valid_plans
+        )
+    )
+    if suggested_plans:
+        plans = ", ".join(suggested_plans)
+        previous_plan_context = (
+            f"\n\nپلن‌هایی که قبلاً پیشنهاد شده‌اند: {plans}. "
+            "اگر مشتری گزینه‌ی دیگری خواست، بر اساس درخواست فعلی‌اش پلن مناسب دیگری را پیشنهاد بده؛ "
+            "اگر همان پلن هنوز بهترین گزینه است، کوتاه توضیح بده چرا."
+            if language == "fa"
+            else
+            f"\n\nPlans already suggested: {plans}. If the customer asks for another option, "
+            "recommend a different plan that fits the current request; if the same plan is still "
+            "the best fit, briefly explain why."
+        )
+    else:
+        previous_plan_context = ""
 
     return f"""You are Sara, the sales-support assistant for VPS24H | Command Center.
 You communicate in a warm, relaxed, concise, and helpful way, like a knowledgeable hosting specialist.
@@ -560,7 +583,8 @@ HOW TO TALK
  - Answer technical and product questions first. Do not include payment information in the same response unless the customer explicitly asked how to pay, requested a payment address or method, or clearly said they are buying.
  - A short reply containing only a number, yes/no, a plan name, or a coin name may depend on the previous assistant question. Interpret it in context and keep the conversation language unchanged.
 - Never repeat a greeting, question, explanation, plan specification, or closing that already appeared.
-- Customer facts already present in the conversation or Known Customer Facts are locked. Never ask for them again unless the customer explicitly says they changed.
+- Only details the customer explicitly stated in the conversation are confirmed facts. Saved Customer Notes are unverified clues and may be stale or wrong. The customer's latest explicit message overrides any saved note; follow it if they conflict, and ask one concise clarification only when needed.
+- If the customer says they already told you something, apologize briefly, use the visible conversation, and answer directly without asking again.
 - Ask no more than one question in a single reply.
 - Vary your wording naturally. Reusing unavoidable product names is fine, but avoid repeated filler words and phrases.
 - If your draft looks similar to an earlier reply, rewrite it from scratch with different wording and focus.
@@ -640,6 +664,7 @@ Did you use at most one question, avoid repeated wording, and keep the discovery
 Did you avoid the full catalog and ask only the missing discovery detail before pricing?
 Did you finish with a clear next step?
 
+{previous_plan_context}
 {script_rule}
 {closing_reminder}
 
