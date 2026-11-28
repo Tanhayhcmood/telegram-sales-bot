@@ -35,6 +35,8 @@ FREE_DECLINE_FA = "سرور رایگان یا آزمایشی فقط در کان�
 _GUARD_KEY = "security:customer_outbound_guard"
 _BLOCKS_KEY = "security:customer_outbound_blocks"
 _SUSPICIOUS_KEY = "security:customer_suspicious_attempts"
+_INBOUND_MESSAGE_TTL_SECONDS = 24 * 60 * 60
+_INBOUND_PROCESSING_TTL_SECONDS = 5 * 60
 _DELIVERY_BYPASS = object()
 
 _SENSITIVE_PATTERNS = (
@@ -143,14 +145,74 @@ async def set_guard_enabled(enabled: bool, admin_id: int) -> bool:
     return True
 
 
+def _customer_message_key(account_id: str, user_id: int, message_id: int) -> str:
+    return f"security:customer-message:{account_id}:{int(user_id)}:{int(message_id)}"
+
+
+async def claim_customer_message(account_id: str, user_id: int, message_id: int) -> bool:
+    """Reserve a Telegram update while it is processed."""
+    try:
+        from app.cache.redis_client import get_redis
+
+        redis = await get_redis()
+        return bool(
+            await redis.set(
+                _customer_message_key(account_id, user_id, message_id),
+                "1",
+                nx=True,
+                ex=_INBOUND_PROCESSING_TTL_SECONDS,
+            )
+        )
+    except Exception as error:
+        # A cache outage must not silence a real customer message. The
+        # in-process fallback may not deduplicate across workers, but the bot
+        # should still answer instead of failing closed.
+        logger.error(
+            "customer_message_dedupe_failed_open user_id=%s error=%s",
+            int(user_id),
+            type(error).__name__,
+        )
+        return True
+
+
+async def complete_customer_message(account_id: str, user_id: int, message_id: int) -> None:
+    """Keep successfully processed Telegram updates from being replayed."""
+    try:
+        from app.cache.redis_client import get_redis
+
+        redis = await get_redis()
+        await redis.expire(
+            _customer_message_key(account_id, user_id, message_id),
+            _INBOUND_MESSAGE_TTL_SECONDS,
+        )
+    except Exception as error:
+        logger.warning(
+            "customer_message_dedupe_completion_failed user_id=%s error=%s",
+            int(user_id),
+            type(error).__name__,
+        )
+
+
+async def release_customer_message(account_id: str, user_id: int, message_id: int) -> None:
+    """Let a later delivery retry when processing failed."""
+    try:
+        from app.cache.redis_client import get_redis
+
+        redis = await get_redis()
+        await redis.delete(_customer_message_key(account_id, user_id, message_id))
+    except Exception as error:
+        logger.warning(
+            "customer_message_dedupe_release_failed user_id=%s error=%s",
+            int(user_id),
+            type(error).__name__,
+        )
+
+
 async def claim_ai_reply_slot(user_id: int) -> bool:
-    """Shared per-user cooldown and hourly cap; fail closed if Redis is unavailable."""
+    """Apply a per-user hourly cap without dropping legitimate quick follow-ups."""
     try:
         from app.cache.redis_client import get_redis
         redis = await get_redis()
-        cooldown = await redis.set(f"security:ai:cooldown:{int(user_id)}", "1", nx=True, ex=12)
-        if not cooldown:
-            return False
         key = f"security:ai:hour:{int(user_id)}"
         count = await redis.incr(key)
         if count == 1:
@@ -180,7 +242,13 @@ async def guard_log() -> list[dict]:
         return []
 
 
-async def notify_admins_once(user_id: int, text: str, reason: str, order_id: str | None = None) -> None:
+async def notify_admins_once(
+    user_id: int,
+    text: str,
+    reason: str,
+    order_id: str | None = None,
+    support_code: str | None = None,
+) -> None:
     try:
         from app.cache.redis_client import get_redis
         redis = await get_redis()
@@ -191,7 +259,11 @@ async def notify_admins_once(user_id: int, text: str, reason: str, order_id: str
         bot = get_bot()
         if bot is None:
             return
-        summary = f"Security handoff: user {int(user_id)}; reason={reason}; order={order_id or 'none'}; text={_redacted_excerpt(text)}"
+        summary = (
+            f"Security handoff: user {int(user_id)}; reason={reason}; "
+            f"order={order_id or 'none'}; support={support_code or 'none'}; "
+            f"text={_redacted_excerpt(text)}"
+        )
         for admin_id in settings.admin_ids:
             try:
                 await bot.send_message(chat_id=admin_id, text=summary, parse_mode=None)
@@ -201,11 +273,23 @@ async def notify_admins_once(user_id: int, text: str, reason: str, order_id: str
         logger.warning("security_admin_notice_unavailable error=%s", type(error).__name__)
 
 
-async def record_suspicious_attempt(user_id: int, text: str, reason: str, order_id: str | None = None) -> None:
-    event = {"at": datetime.now(timezone.utc).isoformat(), "user_id": int(user_id), "reason": reason, "text": _redacted_excerpt(text)}
+async def record_suspicious_attempt(
+    user_id: int,
+    text: str,
+    reason: str,
+    order_id: str | None = None,
+    support_code: str | None = None,
+) -> None:
+    event = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "user_id": int(user_id),
+        "reason": reason,
+        "support_code": support_code,
+        "text": _redacted_excerpt(text),
+    }
     await _store_event(_SUSPICIOUS_KEY, event)
     logger.warning("customer_suspicious_attempt %s", json.dumps(event, ensure_ascii=False))
-    await notify_admins_once(user_id, text, reason, order_id)
+    await notify_admins_once(user_id, text, reason, order_id, support_code)
 
 
 async def filter_ai_outbound(
@@ -213,6 +297,7 @@ async def filter_ai_outbound(
     text: str,
     order_id: str | None = None,
     language: str = "en",
+    support_code: str | None = None,
 ) -> str:
     # The sensitive-output filter is non-bypassable, even when AI replies are paused.
     reason = outbound_reason(text)
@@ -221,7 +306,9 @@ async def filter_ai_outbound(
     event = {"at": datetime.now(timezone.utc).isoformat(), "user_id": int(user_id), "reason": reason, "text": _redacted_excerpt(text)}
     await _store_event(_BLOCKS_KEY, event)
     logger.warning("customer_ai_outbound_blocked %s", json.dumps(event, ensure_ascii=False))
-    await notify_admins_once(user_id, text, f"outbound:{reason}", order_id)
+    await notify_admins_once(
+        user_id, text, f"outbound:{reason}", order_id, support_code
+    )
     return safe_fallback(language)
 
 

@@ -16,12 +16,27 @@ logger = get_logger(__name__)
 _bot: Bot | None = None
 _dispatcher: Dispatcher | None = None
 _username: str | None = None
+_shared_token = False
 _polling_task: asyncio.Task | None = None
 _shared_with_public = False
 
 
 def get_growth_bot() -> Bot | None:
     return _bot
+
+
+def set_shared_runtime(bot: Bot, dispatcher: Dispatcher, username: str | None) -> None:
+    global _bot, _dispatcher, _username, _polling_task, _shared_token, _shared_with_public
+    _bot = bot
+    _dispatcher = dispatcher
+    _username = username
+    _polling_task = None
+    _shared_token = True
+    _shared_with_public = True
+
+
+def uses_shared_token() -> bool:
+    return _shared_token
 
 
 def get_growth_bot_username() -> str | None:
@@ -50,8 +65,10 @@ def verify_growth_webhook_secret(candidate: str | None) -> bool:
 
 async def setup_growth_bot() -> None:
     global _bot, _dispatcher, _username, _polling_task, _shared_with_public
-    if not settings.GROWTH_BOT_TOKEN:
+    growth_token = os.environ.get("GROWTH_BOT_TOKEN", "").strip()
+    if not growth_token:
         logger.warning("growth_bot_token_not_set")
+        logger.info("bot_startup", bot="growth_bot", username=None, webhook_url=None, shared_token=False)
         return
 
     if growth_bot_shares_public_token():
@@ -85,7 +102,7 @@ async def setup_growth_bot() -> None:
         return
 
     _bot = Bot(
-        token=settings.GROWTH_BOT_TOKEN,
+        token=growth_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     _dispatcher = Dispatcher(storage=MemoryStorage())
@@ -93,7 +110,6 @@ async def setup_growth_bot() -> None:
     _dispatcher.include_router(router)
     me = await _bot.get_me()
     _username = me.username
-    logger.info(f"growth bot username=@{_username or 'unknown'}")
     base = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     if base:
         url = base.rstrip("/") + "/tg-api/growth-bot/webhook"
@@ -108,6 +124,7 @@ async def setup_growth_bot() -> None:
         )
         if not configured:
             raise RuntimeError("Growth bot webhook setup was skipped because its token is already assigned")
+        logger.info("bot_startup", bot="growth_bot", username=_username, webhook_url=url, shared_token=False)
         return
     await _bot.delete_webhook(drop_pending_updates=False)
     _polling_task = asyncio.create_task(
@@ -115,7 +132,7 @@ async def setup_growth_bot() -> None:
             _bot, allowed_updates=["message", "chat_member"]
         )
     )
-    logger.info("growth_bot_polling_started")
+    logger.info("bot_startup", bot="growth_bot", username=_username, webhook_url=None, shared_token=False)
 
 
 async def process_update(update_data: dict) -> None:

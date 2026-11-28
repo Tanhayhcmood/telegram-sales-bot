@@ -10,7 +10,6 @@ from app.services.ai.response_validation import validate_reply
 from app.services.ai.memory import (
     get_recent_messages,
     build_context_prompt,
-    get_customer_memory,
     upsert_memory,
     upsert_memory_bulk,
 )
@@ -33,7 +32,9 @@ from app.services.sales.payment import (
 )
 from app.services.sales.quick_support import get_quick_support_reply
 from app.services.sales.order_flow import (
+    append_support_reference,
     extract_plan,
+    get_or_create_support_code,
     get_checkout_context_prompt,
     get_order_state,
     get_order_status_reply,
@@ -57,10 +58,11 @@ from app.services.monitoring.metrics_collector import increment_daily_stat
 from app.cache.redis_client import cache_get, cache_set
 from app.services.userbot.challenge_dm_guard import should_silence_challenge_dm
 from app.services.userbot.outbound_guard import (
-    SAFE_FALLBACK,
     ai_paused_reply,
     ai_throttled_reply,
+    claim_customer_message,
     claim_ai_reply_slot,
+    complete_customer_message,
     filter_ai_outbound,
     is_free_server_request,
     is_prompt_injection,
@@ -68,6 +70,7 @@ from app.services.userbot.outbound_guard import (
     notify_admins_once,
     outbound_reason,
     record_suspicious_attempt,
+    release_customer_message,
     sanitize_history,
     sanitize_model_context,
     safe_fallback,
@@ -97,7 +100,7 @@ logger = get_logger(__name__)
 
 async def _send_customer_text(event, user_id: int, text: str, *, ai_generated: bool = False, order_id: str | None = None, **kwargs):
     await send_customer_message(
-        event.reply,
+        event.respond,
         user_id,
         text,
         ai_generated=ai_generated,
@@ -106,7 +109,20 @@ async def _send_customer_text(event, user_id: int, text: str, *, ai_generated: b
     )
 
 
-async def _send_fixed_reply(session, conv_id, event, user_id: int, text: str, deadline: float, order_id: str | None = None):
+async def _send_fixed_reply(
+    session,
+    conv_id,
+    event,
+    user_id: int,
+    text: str,
+    deadline: float,
+    order_id: str | None = None,
+    support_code: str | None = None,
+    language: str = "en",
+    announce_support_code: bool = False,
+):
+    if announce_support_code:
+        text = append_support_reference(text, support_code, language)
     await save_message(session, conv_id, None, "outbound", text, ai_generated=False)
     await session.commit()
     try:
@@ -157,11 +173,7 @@ GREETING_REPLIES = {
 }
 
 FALLBACK_MESSAGES = {
-    "fa": (
-        "پیامت رسید. برای اینکه دقیق راهنمایی‌ت کنم، سرور رو برای سایت، بات یا گیم می‌خوای؟",
-        "متوجه شدم. فقط بگو چه کاری می‌خوای روی سرور انجام بدی تا گزینه مناسب رو پیشنهاد بدم.",
-        "دارم درخواستت رو بررسی می‌کنم؛ استفاده اصلیت از سرور چیه؟",
-    ),
+    "fa": "الان نتونستم پاسخ دقیق آماده کنم؛ لطفاً کمی بعد دوباره پیام بده.",
     "ar": "شكراً لرسالتك 🙏 سيرد عليك أحد زملائي قريباً.",
     "tr": "Mesajınız için teşekkürler 🙏 Ekibimizden biri kısa sürede size dönecek.",
     "ru": "Спасибо за ваше сообщение 🙏 Один из наших сотрудников свяжется с вами в ближайшее время.",
@@ -197,12 +209,20 @@ def _fallback_reply(language: str, user_id: int, text: str) -> str:
     return options[seed % len(options)]
 
 
-async def _notify_payment_receipt(event, sender, order_state: dict, caption: str, has_media: bool) -> None:
+async def _notify_payment_receipt(
+    event,
+    sender,
+    order_state: dict,
+    caption: str,
+    has_media: bool,
+    support_code: str | None = None,
+) -> None:
     """Forward a submitted receipt to configured operators without exposing secrets."""
     order_id = order_state.get("order_id", "unknown")
     note = (
         "🧾 Payment receipt submitted\n"
         f"Order: `{order_id}`\n"
+        f"Support: `{support_code or 'unassigned'}`\n"
         f"Customer: `{sender.id}`"
     )
     if caption.strip():
@@ -303,8 +323,7 @@ def _build_model_messages(
     limit: int,
 ) -> list[dict]:
     """Build a bounded, ordered chat-completions payload for one conversation."""
-    previous_limit = max(limit - 1, 0)
-    previous = history[-previous_limit:] if previous_limit else []
+    previous = history[-(limit - 1):] if limit > 1 else []
     return previous + [{"role": "user", "content": current_text}]
 
 
@@ -326,18 +345,40 @@ async def handle_private_message(event, account_id: str):
     if not text.strip() and not has_media:
         return
 
+    message_id = getattr(event.message, "id", None)
     lock_key = (account_id, user_id)
     lock = _conversation_locks.setdefault(lock_key, asyncio.Lock())
     async with lock:
-        await _handle_private_message(
-            event,
+        if message_id is not None and not await claim_customer_message(
             account_id,
-            sender,
             user_id,
-            text,
-            reply_deadline=reply_deadline,
-            has_media=has_media,
-        )
+            message_id,
+        ):
+            logger.info(
+                "duplicate_customer_update_ignored",
+                user_id=user_id,
+                account_id=account_id,
+                telegram_message_id=message_id,
+            )
+            return
+        completed = False
+        try:
+            await _handle_private_message(
+                event,
+                account_id,
+                sender,
+                user_id,
+                text,
+                reply_deadline=reply_deadline,
+                has_media=has_media,
+            )
+            completed = True
+        finally:
+            if message_id is not None:
+                if completed:
+                    await complete_customer_message(account_id, user_id, message_id)
+                else:
+                    await release_customer_message(account_id, user_id, message_id)
 
 
 async def _handle_private_message(
@@ -399,58 +440,88 @@ async def _handle_private_message(
         history_before_current = await get_recent_messages(
             session,
             conv.id,
-            limit=max(settings.CONVERSATION_HISTORY_LIMIT - 1, 0),
+            limit=10,
+        )
+        support_code, support_code_created = get_or_create_support_code(conv)
+        announce_support_code = support_code_created or not any(
+            message.get("role") == "assistant" for message in history_before_current
         )
         await save_message(session, conv.id, event.message.id, "inbound", inbound_content)
         await session.flush()
         order_state = get_order_state(customer)
         order_id = order_state.get("order_id")
+
+        async def send_first_reply(reply_text: str) -> None:
+            await _send_fixed_reply(
+                session,
+                conv.id,
+                event,
+                user_id,
+                reply_text,
+                reply_deadline,
+                order_id,
+                support_code=support_code,
+                language=language,
+                announce_support_code=announce_support_code,
+            )
+
         receipt_event = is_payment_receipt_message(text, has_media=has_media, stage=order_state.get("stage"))
         forwarded = bool(getattr(event.message, "fwd_from", None))
 
         # Forwarded text, prompt injection, and encoded payloads are untrusted.
         if forwarded or (is_prompt_injection(text) and not receipt_event):
-            await record_suspicious_attempt(user_id, text, "forwarded_or_prompt_injection", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, safe_fallback(language), reply_deadline, order_id)
+            await record_suspicious_attempt(
+                user_id, text, "forwarded_or_prompt_injection", order_id, support_code=support_code
+            )
+            await send_first_reply(safe_fallback(language))
             return
         if receipt_event and is_prompt_injection(text):
-            await record_suspicious_attempt(user_id, text, "untrusted_receipt_caption", order_id)
+            await record_suspicious_attempt(
+                user_id, text, "untrusted_receipt_caption", order_id, support_code=support_code
+            )
 
         # Free/trial/test/giveaway/discounted server requests use fixed copy; they
         # never reach the model or cause provisioning.
         if not receipt_event and is_free_server_request(text):
             free_reply = get_free_server_reply(text, language) or support_handoff(language)
-            await _send_fixed_reply(session, conv.id, event, user_id, free_reply, reply_deadline, order_id)
+            await send_first_reply(free_reply)
             return
 
         # Delivery requests can only reach the separate paid-order module.
         if not receipt_event and is_delivery_request(text):
             if not order_id:
                 payment_reply = PAYMENT_NOT_CONFIRMED_FA if language == "fa" else PAYMENT_NOT_CONFIRMED_EN
-                await _send_fixed_reply(session, conv.id, event, user_id, payment_reply, reply_deadline, order_id)
+                await send_first_reply(payment_reply)
                 return
-            delivery_result = await deliver_paid_order(str(order_id), user_id, event.reply, language)
+            delivery_result = await deliver_paid_order(str(order_id), user_id, event.respond, language)
             if delivery_result == "delivered":
                 await session.commit()
                 return
-            await _send_fixed_reply(session, conv.id, event, user_id, delivery_result, reply_deadline, order_id)
+            await send_first_reply(delivery_result)
             return
 
         if not receipt_event and is_support_request(text):
-            await notify_admins_once(user_id, text, "support_handoff", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, support_handoff(language), reply_deadline, order_id)
+            await notify_admins_once(
+                user_id, text, "support_handoff", order_id, support_code=support_code
+            )
+            await send_first_reply(support_handoff(language))
             return
 
         if not receipt_event and outbound_reason(text):
-            await record_suspicious_attempt(user_id, text, "sensitive_or_secret_input", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, safe_fallback(language), reply_deadline, order_id)
+            await record_suspicious_attempt(
+                user_id, text, "sensitive_or_secret_input", order_id, support_code=support_code
+            )
+            await send_first_reply(safe_fallback(language))
             return
 
         # Screenshots are never OCR'd or passed to the model. Payment receipts
         # are handled by the existing human-verification path below.
         if has_media and not receipt_event:
-            await notify_admins_once(user_id, text or "[image/media attachment]", "untrusted_media_handoff", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, support_handoff(language), reply_deadline, order_id)
+            await notify_admins_once(
+                user_id, text or "[image/media attachment]", "untrusted_media_handoff", order_id,
+                support_code=support_code,
+            )
+            await send_first_reply(support_handoff(language))
             return
 
         # ── Greeting fast-path ─────────────────────────────────────────────
@@ -461,6 +532,8 @@ async def _handle_private_message(
             if msg_count_check == 0:
                 greeting_reply = GREETING_REPLIES.get(language)
                 if greeting_reply:
+                    if announce_support_code:
+                        greeting_reply = append_support_reference(greeting_reply, support_code, language)
                     await save_message(session, conv.id, None, "outbound", greeting_reply, ai_generated=False)
                     await session.commit()
                     try:
@@ -488,13 +561,17 @@ async def _handle_private_message(
                 plan=order_state.get("plan") or extract_plan(text, history_before_current),
                 receipt_message_id=str(event.message.id),
                 receipt_has_transaction_reference=has_transaction_reference(text),
+                support_code=support_code,
             )
+            order_id = order_state.get("order_id") or order_id
             await mark_followup_done(session, customer.id)
             receipt_reply = get_receipt_received_reply(
                 language,
                 order_state,
                 has_transaction_reference(text),
             )
+            if announce_support_code:
+                receipt_reply = append_support_reference(receipt_reply, support_code, language)
             await save_message(
                 session,
                 conv.id,
@@ -510,6 +587,7 @@ async def _handle_private_message(
                 order_state,
                 text,
                 has_media,
+                support_code=support_code,
             )
             try:
                 await wait_for_reply_deadline(reply_deadline)
@@ -529,7 +607,7 @@ async def _handle_private_message(
         messages = _build_model_messages(
             history,
             text,
-            settings.CONVERSATION_HISTORY_LIMIT,
+            10,
         )
         quick_support_reply = get_quick_support_reply(text, language)
         order_status_reply = (
@@ -558,7 +636,7 @@ async def _handle_private_message(
             None if quick_support_reply else (
                 order_status_reply
                 or payment_problem_reply
-                or get_direct_sales_reply(text, history, language)
+                or get_direct_sales_reply(text, history_before_current, language)
             )
         )
         discount_reply = None if quick_support_reply else get_discount_reply(text, history, language)
@@ -570,19 +648,23 @@ async def _handle_private_message(
                 "payment_pending",
                 plan=selected_plan,
                 payment_method=payment_method,
+                support_code=support_code,
             )
         elif payment_reply and is_purchase_intent(text):
             order_state = update_order_state(
                 customer,
                 "payment_method_selection",
                 plan=selected_plan,
+                support_code=support_code,
             )
         elif payment_selection_confirmation:
             order_state = update_order_state(
                 customer,
                 "payment_method_selection",
                 plan=selected_plan,
+                support_code=support_code,
             )
+        order_id = order_state.get("order_id") or order_id
         payment_addendum = payment_reply if payment_reply and not payment_only else None
         if payment_reply and payment_only:
             direct_reply = payment_reply
@@ -602,7 +684,10 @@ async def _handle_private_message(
                 customer,
                 "plan_recommended",
                 plan=selected_plan,
+                support_code=support_code,
             )
+
+        order_id = order_state.get("order_id") or order_id
 
         if payment_address_sent and payment_method:
             await schedule_followup(session, customer.id, stage="day_1")
@@ -610,8 +695,10 @@ async def _handle_private_message(
         # Deterministic answers stay available; pause or throttle model calls.
         if not direct_reply and not await guard_enabled():
             logger.warning("customer_ai_reply_paused", user_id=user_id, language=language)
-            await notify_admins_once(user_id, text, "guard_paused", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, ai_paused_reply(language), reply_deadline, order_id)
+            await notify_admins_once(
+                user_id, text, "guard_paused", order_id, support_code=support_code
+            )
+            await send_first_reply(ai_paused_reply(language))
             return
         if not direct_reply and not await claim_ai_reply_slot(user_id):
             logger.info("customer_ai_reply_throttled", user_id=user_id, language=language)
@@ -620,6 +707,13 @@ async def _handle_private_message(
                 reply_deadline, order_id,
             )
             return
+
+        # Use only notes that existed before this message's AI classification.
+        # The classifier's guesses are useful for lead tracking, but must not
+        # become "facts" that steer its own answer.
+        context_prompt = sanitize_model_context(
+            await build_context_prompt(session, customer, conv.id)
+        )
 
         # Deterministic answers should not wait for a second AI request. The
         # classifier still runs for normal messages, but a slow provider cannot
@@ -702,11 +796,10 @@ async def _handle_private_message(
         if classification.get("competitor_mentioned"):
             await upsert_memory(session, customer.id, "competitor", classification["competitor_mentioned"], confidence=1.0)
 
-        context_prompt = sanitize_model_context(await build_context_prompt(session, customer, conv.id))
-        known_facts = await get_customer_memory(session, customer.id)
         discovery_completed = any(
-            known_facts.get(key, {}).get("value")
-            for key in ("use_case", "budget_max", "budget_min", "team_size")
+            message.get("role") == "user"
+            and has_customer_context_hint(str(message.get("content") or ""))
+            for message in history_before_current
         )
 
         objection_hint = ""
@@ -724,6 +817,11 @@ async def _handle_private_message(
             if message.get("role") == "assistant" and message.get("content")
         ]
         discovery_question_count = _count_opening_discovery_questions(previous_replies)
+        suggested_plans_key = f"sales:suggested_plans:{account_id}:{user_id}"
+        suggested_plans_raw = await cache_get(suggested_plans_key) or ""
+        suggested_plans = [
+            item.strip() for item in str(suggested_plans_raw).splitlines() if item.strip()
+        ]
         system_prompt = get_system_prompt(
             language,
             is_first_reply=is_first_reply,
@@ -735,6 +833,7 @@ async def _handle_private_message(
                 or has_customer_context_hint(text)
                 or bool(direct_reply)
             ),
+            previously_suggested_plans=suggested_plans,
         )
         checkout_prompt = get_checkout_context_prompt(order_state, language)
         full_system = f"{system_prompt}\n\n{context_prompt}\n\n{checkout_prompt}{objection_hint}"
@@ -816,10 +915,36 @@ async def _handle_private_message(
                 reply_is_ai = False
 
         if reply_is_ai:
-            reply = await filter_ai_outbound(user_id, reply, order_id, language)
+            reply = await filter_ai_outbound(
+                user_id,
+                reply,
+                order_id,
+                language=language,
+                support_code=support_code,
+            )
+
+        if announce_support_code:
+            if payment_reply and reply == payment_reply and not payment_addendum:
+                reply = append_support_reference(reply, support_code, language)
+                payment_reply = reply
+            else:
+                reply = append_support_reference(reply, support_code, language)
 
         if payment_addendum:
             reply = f"{reply.rstrip()}\n\n{payment_addendum}"
+
+        suggested_plan = extract_plan(reply, [])
+        if suggested_plan:
+            suggested_plan = str(suggested_plan).strip()
+            if suggested_plan and suggested_plan.casefold() not in {
+                item.casefold() for item in suggested_plans
+            }:
+                suggested_plans.append(suggested_plan)
+                await cache_set(
+                    suggested_plans_key,
+                    "\n".join(suggested_plans),
+                    ttl=settings.CONVERSATION_ACTIVE_TTL,
+                )
 
         await save_message(
             session, conv.id, None, "outbound", reply,

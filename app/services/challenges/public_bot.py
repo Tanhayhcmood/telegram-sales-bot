@@ -54,10 +54,11 @@ def get_public_dispatcher() -> Dispatcher | None:
 
 
 def growth_bot_shares_public_token() -> bool:
+    public_token = (settings.public_bot_token or "").strip()
+    growth_token = os.environ.get("GROWTH_BOT_TOKEN", "").strip()
     return bool(
-        settings.public_bot_token
-        and settings.GROWTH_BOT_TOKEN
-        and settings.public_bot_token == settings.GROWTH_BOT_TOKEN
+        public_token
+        and (not growth_token or public_token == growth_token)
     )
 
 
@@ -124,15 +125,33 @@ async def _require_membership(message: Message) -> bool:
 
     Always call this as the very FIRST check inside every protected handler.
     """
+    user_id = message.from_user.id if message.from_user else None
+    logger.info("middleware_enter", middleware="force_subscription", user_id=user_id)
     if _bot is None:
         await message.answer(
             "⚠️ The bot is starting up. Please wait a few seconds.",
             parse_mode=ParseMode.HTML,
         )
+        logger.info("reply_sent", handler="force_subscription", user_id=user_id)
+        logger.info(
+            "middleware_exit", middleware="force_subscription", user_id=user_id,
+            decision="blocked", reason="bot_unavailable",
+        )
         return False
     allowed, statuses = await check_membership(_bot, message.from_user.id)
     if not allowed:
         await send_gate(message, statuses)
+        logger.info("reply_sent", handler="force_subscription", user_id=user_id)
+    if allowed:
+        reason = "membership_passed" if statuses else "no_membership_checks"
+    elif any(status["status"] == "unverified" for status in statuses):
+        reason = "membership_unverified"
+    else:
+        reason = "not_joined"
+    logger.info(
+        "middleware_exit", middleware="force_subscription", user_id=user_id,
+        decision="allowed" if allowed else "blocked", reason=reason,
+    )
     return allowed
 
 
@@ -172,13 +191,25 @@ def _challenge_text(challenge: Challenge) -> str:
 
 async def _load_user(message: Message, referral_code: str | None = None):
     user = message.from_user
-    async with AsyncSessionLocal() as session:
-        public_user, _ = await get_or_create_public_user(
-            session, user.id, user.username, user.full_name, referral_code=referral_code
+    logger.info("user_db_step_enter", step="load_or_create_user", user_id=user.id)
+    try:
+        async with AsyncSessionLocal() as session:
+            public_user, _ = await get_or_create_public_user(
+                session, user.id, user.username, user.full_name, referral_code=referral_code
+            )
+            await session.commit()
+            await session.refresh(public_user)
+    except Exception:
+        logger.info(
+            "user_db_step_exit", step="load_or_create_user", user_id=user.id,
+            decision="blocked", reason="database_error",
         )
-        await session.commit()
-        await session.refresh(public_user)
-        return public_user
+        raise
+    logger.info(
+        "user_db_step_exit", step="load_or_create_user", user_id=user.id,
+        decision="allowed", reason="user_loaded",
+    )
+    return public_user
 
 
 async def _send_registration(message: Message, challenge: Challenge | None, user) -> None:
@@ -197,15 +228,30 @@ async def _send_registration(message: Message, challenge: Challenge | None, user
         parse_mode=ParseMode.HTML,
         reply_markup=_registration_keyboard(challenge.slug if challenge else ""),
     )
+    logger.info("reply_sent", handler="registration", user_id=message.from_user.id if message.from_user else None)
 
 
 async def _send_challenge(message: Message, challenge: Challenge, public_user) -> bool:
     """Send the challenge question. Re-checks membership as final guard."""
+    user_id = message.from_user.id if message.from_user else None
     if _bot is not None:
+        logger.info("middleware_enter", middleware="force_subscription_final_check", user_id=user_id)
         allowed, statuses = await check_membership(_bot, message.from_user.id)
         if not allowed:
             await send_gate(message, statuses)
+            logger.info("reply_sent", handler="force_subscription_final_check", user_id=user_id)
+            reason = "membership_unverified" if any(
+                status["status"] == "unverified" for status in statuses
+            ) else "not_joined"
+            logger.info(
+                "middleware_exit", middleware="force_subscription_final_check", user_id=user_id,
+                decision="blocked", reason=reason,
+            )
             return False
+        logger.info(
+            "middleware_exit", middleware="force_subscription_final_check", user_id=user_id,
+            decision="allowed", reason="membership_passed" if statuses else "no_membership_checks",
+        )
     async with AsyncSessionLocal() as session:
         current_user = await session.scalar(
             select(PublicUser).where(PublicUser.telegram_id == message.from_user.id)
@@ -228,6 +274,7 @@ async def _send_challenge(message: Message, challenge: Challenge, public_user) -
         if not participant.answer_submitted
         else None,
     )
+    logger.info("reply_sent", handler="public_challenge", user_id=user_id)
     return True
 
 
@@ -235,6 +282,8 @@ async def _send_challenge(message: Message, challenge: Challenge, public_user) -
 
 @router.message(CommandStart())
 async def start(message: Message):
+    user_id = message.from_user.id if message.from_user else None
+    logger.info("handler_matched", name="public_start", user_id=user_id)
     # STEP 1: membership gate — always the very first action
     if not await _require_membership(message):
         return
@@ -249,24 +298,36 @@ async def start(message: Message):
     user = await _load_user(message, referral_code=referral_code)
 
     # STEP 4: determine what to show
-    async with AsyncSessionLocal() as session:
-        challenge = (
-            await session.scalar(
-                select(Challenge).where(Challenge.slug == slug, Challenge.language == "en")
-            )
-            if slug
-            else await get_active_challenge(session)
-        )
-        already_joined = (
-            await session.scalar(
-                select(ChallengeParticipant.id).where(
-                    ChallengeParticipant.challenge_id == challenge.id,
-                    ChallengeParticipant.telegram_id == message.from_user.id,
+    logger.info("user_db_step_enter", step="active_challenge_lookup", user_id=user_id)
+    try:
+        async with AsyncSessionLocal() as session:
+            challenge = (
+                await session.scalar(
+                    select(Challenge).where(Challenge.slug == slug, Challenge.language == "en")
                 )
+                if slug
+                else await get_active_challenge(session)
             )
-            if challenge and challenge.status == "active"
-            else None
+            already_joined = (
+                await session.scalar(
+                    select(ChallengeParticipant.id).where(
+                        ChallengeParticipant.challenge_id == challenge.id,
+                        ChallengeParticipant.telegram_id == message.from_user.id,
+                    )
+                )
+                if challenge and challenge.status == "active"
+                else None
+            )
+    except Exception:
+        logger.info(
+            "user_db_step_exit", step="active_challenge_lookup", user_id=user_id,
+            decision="blocked", reason="database_error",
         )
+        raise
+    logger.info(
+        "user_db_step_exit", step="active_challenge_lookup", user_id=user_id,
+        decision="allowed", reason="lookup_complete",
+    )
 
     if user.terms_accepted_at is None:
         await _send_registration(
@@ -282,6 +343,7 @@ async def start(message: Message):
             parse_mode=ParseMode.HTML,
             reply_markup=_profile_keyboard(),
         )
+        logger.info("reply_sent", handler="public_start", user_id=user_id)
         return
 
     if already_joined:
@@ -291,6 +353,7 @@ async def start(message: Message):
             parse_mode=ParseMode.HTML,
             reply_markup=_profile_keyboard(),
         )
+        logger.info("reply_sent", handler="public_start", user_id=user_id)
         return
 
     await _send_challenge(message, challenge, user)
@@ -677,13 +740,76 @@ async def _run_polling(bot: Bot, dispatcher: Dispatcher) -> None:
             await asyncio.sleep(5)
 
 
+async def setup_shared_bots() -> None:
+    """Start public and growth flows on one bot when they share a token."""
+    global _bot, _dispatcher, _username, _polling_task
+    public_token = (settings.public_bot_token or "").strip()
+    if not public_token:
+        for bot_name in ("public_bot", "growth_bot"):
+            logger.info("bot_startup", bot=bot_name, username=None,
+                        webhook_url=None, shared_token=False)
+        return
+
+    _bot = Bot(
+        token=public_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    _dispatcher = Dispatcher(storage=MemoryStorage())
+    from app.services.growth import bot as growth_bot
+    from app.services.growth.public_handlers import router as growth_router
+    # Growth links carry a growth_ prefix or round UUID; other /start payloads
+    # fall through to the public challenge router.
+    _dispatcher.include_router(growth_router)
+    _dispatcher.include_router(router)
+
+    try:
+        me = await _bot.get_me()
+        _username = me.username
+    except Exception as exc:
+        logger.error("public_bot_identity_failed", exception_type=type(exc).__name__)
+    growth_bot.set_shared_runtime(_bot, _dispatcher, _username)
+
+    webhook_url = None
+    base = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if base:
+        candidate_url = base.rstrip("/") + "/tg-api/public-bot/webhook"
+        try:
+            from app.services.telegram_webhooks import ensure_telegram_webhook
+
+            configured = await ensure_telegram_webhook(
+                _bot,
+                url=candidate_url,
+                owner_username=_username,
+                allowed_updates=["message", "callback_query", "chat_member"],
+            )
+            if not configured:
+                raise RuntimeError("Shared public bot webhook setup was skipped")
+            webhook_url = candidate_url
+        except Exception as exc:
+            logger.error("shared_bot_webhook_setup_failed", exception_type=type(exc).__name__)
+            return
+
+    if webhook_url is None:
+        try:
+            await _bot.delete_webhook(drop_pending_updates=False)
+        except Exception as exc:
+            logger.warning("shared_bot_webhook_clear_failed", exception_type=type(exc).__name__)
+        _polling_task = asyncio.create_task(_run_polling(_bot, _dispatcher))
+
+    for bot_name in ("public_bot", "growth_bot"):
+        logger.info("bot_startup", bot=bot_name, username=_username,
+                    webhook_url=webhook_url, shared_token=True)
+
+
 async def setup_public_bot() -> None:
     global _bot, _dispatcher, _username, _polling_task, _growth_router_included
-    if not settings.public_bot_token:
+    public_token = (settings.public_bot_token or "").strip()
+    if not public_token:
         logger.warning("public_bot_token_not_set")
+        logger.info("bot_startup", bot="public_bot", username=None, webhook_url=None, shared_token=False)
         return
     _bot = Bot(
-        token=settings.public_bot_token,
+        token=public_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     _dispatcher = Dispatcher(storage=MemoryStorage())
@@ -703,11 +829,9 @@ async def setup_public_bot() -> None:
         logger.info("public_bot_identity", bot_username=_username or "unknown")
     except Exception as exc:
         logger.error("public_bot_identity_failed", error=str(exc))
-    webhook_url = (
-        os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
-    )
-    if webhook_url:
-        url = webhook_url.rstrip("/") + "/tg-api/public-bot/webhook"
+    base = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    if base:
+        url = base.rstrip("/") + "/tg-api/public-bot/webhook"
         try:
             from app.services.telegram_webhooks import ensure_telegram_webhook
 
@@ -719,6 +843,7 @@ async def setup_public_bot() -> None:
             )
             if not configured:
                 raise RuntimeError("Public bot token is already assigned to a different webhook URL")
+            logger.info("bot_startup", bot="public_bot", username=_username, webhook_url=url, shared_token=False)
             return
         except Exception as exc:
             # Do not delete a possibly valid webhook or start polling when a
@@ -728,11 +853,10 @@ async def setup_public_bot() -> None:
             return
     try:
         await _bot.delete_webhook(drop_pending_updates=False)
-        logger.info("public_bot_webhook_cleared_for_polling")
     except Exception as exc:
         logger.warning("public_bot_webhook_clear_failed", error=str(exc))
     _polling_task = asyncio.create_task(_run_polling(_bot, _dispatcher))
-    logger.info("public_bot_polling_started")
+    logger.info("bot_startup", bot="public_bot", username=_username, webhook_url=None, shared_token=False)
 
 
 async def process_update(update_data: dict) -> None:
