@@ -25,8 +25,10 @@ from app.services.sales.direct_questions import (
 )
 from app.services.sales.payment import (
     get_payment_reply,
+    is_payment_selection_confirmation,
     is_payment_only_request,
     is_purchase_intent,
+    payment_selection_clarification,
     split_payment_message,
 )
 from app.services.sales.quick_support import get_quick_support_reply
@@ -56,6 +58,8 @@ from app.cache.redis_client import cache_get, cache_set
 from app.services.userbot.challenge_dm_guard import should_silence_challenge_dm
 from app.services.userbot.outbound_guard import (
     SAFE_FALLBACK,
+    ai_paused_reply,
+    ai_throttled_reply,
     claim_ai_reply_slot,
     filter_ai_outbound,
     is_free_server_request,
@@ -66,6 +70,7 @@ from app.services.userbot.outbound_guard import (
     record_suspicious_attempt,
     sanitize_history,
     sanitize_model_context,
+    safe_fallback,
     send_customer_message,
     support_handoff,
     guard_enabled,
@@ -406,7 +411,7 @@ async def _handle_private_message(
         # Forwarded text, prompt injection, and encoded payloads are untrusted.
         if forwarded or (is_prompt_injection(text) and not receipt_event):
             await record_suspicious_attempt(user_id, text, "forwarded_or_prompt_injection", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, SAFE_FALLBACK, reply_deadline, order_id)
+            await _send_fixed_reply(session, conv.id, event, user_id, safe_fallback(language), reply_deadline, order_id)
             return
         if receipt_event and is_prompt_injection(text):
             await record_suspicious_attempt(user_id, text, "untrusted_receipt_caption", order_id)
@@ -438,7 +443,7 @@ async def _handle_private_message(
 
         if not receipt_event and outbound_reason(text):
             await record_suspicious_attempt(user_id, text, "sensitive_or_secret_input", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, SAFE_FALLBACK, reply_deadline, order_id)
+            await _send_fixed_reply(session, conv.id, event, user_id, safe_fallback(language), reply_deadline, order_id)
             return
 
         # Screenshots are never OCR'd or passed to the model. Payment receipts
@@ -544,7 +549,10 @@ async def _handle_private_message(
             if quick_support_reply or order_status_reply or payment_problem_reply
             else get_payment_reply(text, language, None, history)
         )
-        payment_only = bool(payment_reply and is_payment_only_request(text, history))
+        payment_selection_confirmation = is_payment_selection_confirmation(text, history)
+        payment_only = bool(
+            payment_reply and is_payment_only_request(text, history)
+        ) or payment_selection_confirmation
         payment_address_sent = bool(payment_reply and "<code>" in payment_reply)
         direct_reply = (
             None if quick_support_reply else (
@@ -564,6 +572,12 @@ async def _handle_private_message(
                 payment_method=payment_method,
             )
         elif payment_reply and is_purchase_intent(text):
+            order_state = update_order_state(
+                customer,
+                "payment_method_selection",
+                plan=selected_plan,
+            )
+        elif payment_selection_confirmation:
             order_state = update_order_state(
                 customer,
                 "payment_method_selection",
@@ -595,12 +609,16 @@ async def _handle_private_message(
 
         # Deterministic answers stay available; pause or throttle model calls.
         if not direct_reply and not await guard_enabled():
+            logger.warning("customer_ai_reply_paused", user_id=user_id, language=language)
             await notify_admins_once(user_id, text, "guard_paused", order_id)
-            await _send_fixed_reply(session, conv.id, event, user_id, support_handoff(language), reply_deadline, order_id)
+            await _send_fixed_reply(session, conv.id, event, user_id, ai_paused_reply(language), reply_deadline, order_id)
             return
         if not direct_reply and not await claim_ai_reply_slot(user_id):
-            logger.info("customer_ai_cooldown", user_id=user_id)
-            await session.commit()
+            logger.info("customer_ai_reply_throttled", user_id=user_id, language=language)
+            await _send_fixed_reply(
+                session, conv.id, event, user_id, ai_throttled_reply(language),
+                reply_deadline, order_id,
+            )
             return
 
         # Deterministic answers should not wait for a second AI request. The
@@ -775,7 +793,11 @@ async def _handle_private_message(
                         )
         except Exception as ai_err:
             logger.error("ai_failed_using_fallback", user_id=user_id, error=str(ai_err))
-            reply = _fallback_reply(language, user_id, text)
+            reply = (
+                payment_selection_clarification(language)
+                if payment_selection_confirmation
+                else _fallback_reply(language, user_id, text)
+            )
             reply_is_ai = False
 
         if not payment_reply or payment_addendum:
@@ -786,11 +808,15 @@ async def _handle_private_message(
                     language=language,
                     payment_allowed=False,
                 )
-                reply = _fallback_reply(language, user_id, text)
+                reply = (
+                    payment_selection_clarification(language)
+                    if payment_selection_confirmation
+                    else _fallback_reply(language, user_id, text)
+                )
                 reply_is_ai = False
 
         if reply_is_ai:
-            reply = await filter_ai_outbound(user_id, reply, order_id)
+            reply = await filter_ai_outbound(user_id, reply, order_id, language)
 
         if payment_addendum:
             reply = f"{reply.rstrip()}\n\n{payment_addendum}"

@@ -18,6 +18,16 @@ _PERSIAN_EXCLUSIVE = set("پچژگکی‌")
 _PERSIAN_WORD_HINTS = (
     "سلام",
     "درود",
+    "بله",
+    "آره",
+    "اره",
+    "باشه",
+    "حتما",
+    "حتماً",
+    "درسته",
+    "اوکی",
+    "نه",
+    "خیر",
     "سرور",
     "پرداخت",
     "واریز",
@@ -34,6 +44,11 @@ _PERSIAN_WORD_HINTS = (
     "لطفا",
     "لطفاً",
 )
+
+_LANGUAGE_NEUTRAL_REPLIES = {
+    "yes", "yep", "yeah", "ok", "okay", "sure", "right", "correct", "fine",
+    "no", "nope", "1", "2", "3",
+}
 
 
 def normalize_language_code(code: str | None) -> str:
@@ -75,6 +90,9 @@ async def detect_language(text: str, fallback_language: str | None = None) -> st
         return normalize_language_code(fallback_language)
     if _looks_persian(text):
         return "fa"
+    normalized = _normalized_short_text(text)
+    if normalized in _LANGUAGE_NEUTRAL_REPLIES:
+        return normalize_language_code(fallback_language)
     if not _contains_letters(text):
         return normalize_language_code(fallback_language)
     return DEFAULT_LANGUAGE

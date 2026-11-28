@@ -1,0 +1,83 @@
+"""Persist Growth Challenge scheduler state and challenge signatures.
+
+Revision ID: 7a1c9e2d4f60
+Revises: cc8f2a91d7e6, d1e2f3a4b5c6
+"""
+
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+revision: str = "7a1c9e2d4f60"
+down_revision: Union[str, Sequence[str], None] = (
+    "cc8f2a91d7e6",
+    "d1e2f3a4b5c6",
+)
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    # Older releases reset the clock to nine hours after finalization. The
+    # canonical due time is nine hours after round start, regardless of downtime.
+    op.execute(
+        "UPDATE growth_rounds "
+        "SET next_round_at = started_at + INTERVAL '9 hours'"
+    )
+    op.add_column(
+        "growth_rounds",
+        sa.Column("challenge_signature", sa.String(length=240), nullable=True),
+    )
+    op.execute(
+        "UPDATE growth_rounds "
+        "SET challenge_signature = left("
+        "  challenge_type || '|' || "
+        "  COALESCE(NULLIF(challenge_angle, ''), 'legacy challenge'), "
+        "  240"
+        ") "
+        "WHERE challenge_signature IS NULL"
+    )
+    op.create_table(
+        "growth_scheduler_state",
+        sa.Column("id", sa.Integer(), nullable=False),
+        sa.Column("last_round_started_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column(
+            "current_phase",
+            sa.String(length=24),
+            nullable=False,
+            server_default="idle",
+        ),
+        sa.Column("next_round_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("now()"),
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("now()"),
+        ),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    op.execute(
+        "INSERT INTO growth_scheduler_state "
+        "(id, last_round_started_at, current_phase, next_round_at) "
+        "SELECT 1, started_at, status, "
+        "started_at + INTERVAL '9 hours' "
+        "FROM growth_rounds ORDER BY started_at DESC LIMIT 1"
+    )
+    op.execute(
+        "INSERT INTO growth_scheduler_state (id, current_phase) "
+        "SELECT 1, 'idle' "
+        "WHERE NOT EXISTS (SELECT 1 FROM growth_scheduler_state WHERE id = 1)"
+    )
+
+
+def downgrade() -> None:
+    op.drop_table("growth_scheduler_state")
+    op.drop_column("growth_rounds", "challenge_signature")

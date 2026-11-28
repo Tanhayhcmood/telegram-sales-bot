@@ -8,8 +8,25 @@ from datetime import datetime, timezone
 import logging
 
 logger = logging.getLogger(__name__)
-SAFE_FALLBACK = "I've passed this to our team, someone will contact you shortly"
-SUPPORT_HANDOFF_FA = "پیامت رو به تیم پشتیبانی ارجاع دادم؛ به‌زودی باهات تماس می‌گیرن."
+SAFE_FALLBACK = "I can't safely provide that detail here. Tell me what you need help with, and I'll guide you without guessing."
+SAFE_FALLBACK_FA = "برای اینکه اطلاعات اشتباه یا حساس ندهم، این مورد را تأیید نمی‌کنم. بگو دقیقاً کدام بخش راهنمایی می‌خواهی تا درست کمکت کنم."
+SUPPORT_HANDOFF_FA = "پیامت رو برای بررسی پشتیبانی ثبت کردم؛ تا زمان بررسی، نتیجه‌ای مثل تأیید پرداخت یا فعال‌سازی رو قطعی اعلام نمی‌کنم."
+AI_PAUSED_EN = "I received your message, but automated replies are temporarily paused. Please try again shortly."
+AI_PAUSED_FA = "پیامت رسید، اما پاسخ‌گویی خودکار موقتاً متوقف است. لطفاً کمی بعد دوباره پیام بده."
+AI_THROTTLED_EN = "I received your message. Give me a moment to finish the previous reply, then send any detail I missed."
+AI_THROTTLED_FA = "پیامت رسید. کمی فرصت بده پاسخ قبلی کامل شود؛ اگر نکته‌ای جا مانده، همان را دوباره بفرست."
+
+
+def safe_fallback(language: str) -> str:
+    return SAFE_FALLBACK_FA if language == "fa" else SAFE_FALLBACK
+
+
+def ai_paused_reply(language: str) -> str:
+    return AI_PAUSED_FA if language == "fa" else AI_PAUSED_EN
+
+
+def ai_throttled_reply(language: str) -> str:
+    return AI_THROTTLED_FA if language == "fa" else AI_THROTTLED_EN
 
 def support_handoff(language: str) -> str:
     return SUPPORT_HANDOFF_FA if language == "fa" else SAFE_FALLBACK
@@ -191,7 +208,12 @@ async def record_suspicious_attempt(user_id: int, text: str, reason: str, order_
     await notify_admins_once(user_id, text, reason, order_id)
 
 
-async def filter_ai_outbound(user_id: int, text: str, order_id: str | None = None) -> str:
+async def filter_ai_outbound(
+    user_id: int,
+    text: str,
+    order_id: str | None = None,
+    language: str = "en",
+) -> str:
     # The sensitive-output filter is non-bypassable, even when AI replies are paused.
     reason = outbound_reason(text)
     if not reason:
@@ -200,7 +222,7 @@ async def filter_ai_outbound(user_id: int, text: str, order_id: str | None = Non
     await _store_event(_BLOCKS_KEY, event)
     logger.warning("customer_ai_outbound_blocked %s", json.dumps(event, ensure_ascii=False))
     await notify_admins_once(user_id, text, f"outbound:{reason}", order_id)
-    return SAFE_FALLBACK
+    return safe_fallback(language)
 
 
 async def send_customer_message(sender, user_id: int, text: str, *, ai_generated: bool = False, delivery_authorization=None, order_id: str | None = None, **kwargs):

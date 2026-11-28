@@ -92,24 +92,6 @@ def _get_webhook_url() -> str | None:
     return base.rstrip('/') + '/tg-api/admin-bot/webhook'
 
 
-async def _ensure_webhook(bot: Bot, webhook_url: str, delay: float = 20.0) -> None:
-    await asyncio.sleep(delay)
-    try:
-        info = await bot.get_webhook_info()
-        if info.url != webhook_url:
-            logger.warning('admin_bot_webhook_lost', current=info.url, expected=webhook_url)
-            await bot.set_webhook(
-                url=webhook_url,
-                drop_pending_updates=False,
-                allowed_updates=['message', 'callback_query'],
-            )
-            logger.info('admin_bot_webhook_reapplied', url=webhook_url)
-        else:
-            logger.info('admin_bot_webhook_verified_ok', url=webhook_url)
-    except Exception as e:
-        logger.error('admin_bot_webhook_verify_failed', error=str(e))
-
-
 async def setup_admin_bot(userbot_manager=None) -> None:
     bot = get_bot()
     if bot is None:
@@ -128,25 +110,26 @@ async def setup_admin_bot(userbot_manager=None) -> None:
     set_alert_sender(send_to_admins)
 
     webhook_url = _get_webhook_url()
+    try:
+        owner_username = (await bot.get_me()).username
+    except Exception as exc:
+        owner_username = None
+        logger.warning('admin_bot_identity_failed', error=str(exc)[:160])
 
     if webhook_url:
         try:
-            await bot.delete_webhook(drop_pending_updates=True)
-            logger.info('admin_bot_old_webhook_cleared')
-        except Exception as e:
-            logger.warning('admin_bot_delete_webhook_failed', error=str(e))
+            from app.services.telegram_webhooks import ensure_telegram_webhook
 
-        try:
-            await bot.set_webhook(
+            configured = await ensure_telegram_webhook(
+                bot,
                 url=webhook_url,
-                drop_pending_updates=True,
+                owner_username=owner_username,
                 allowed_updates=['message', 'callback_query'],
             )
-            logger.info('admin_bot_webhook_set', url=webhook_url)
-            asyncio.create_task(_ensure_webhook(bot, webhook_url, delay=20.0))
+            if not configured:
+                raise RuntimeError("Admin bot token is already assigned to a different webhook URL")
         except Exception as e:
             logger.error('admin_bot_set_webhook_failed', error=str(e))
-            asyncio.create_task(_run_polling(bot, dp))
     else:
         try:
             await bot.delete_webhook(drop_pending_updates=True)

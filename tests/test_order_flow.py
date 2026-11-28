@@ -74,6 +74,7 @@ class OrderFlowTests(unittest.TestCase):
 
         self.assertIn("CHECKOUT BOUNDARY — SALES ONLY", prompt)
         self.assertIn("Never say “paid,” “confirmed,” “completed,” or “activated”", prompt)
+        self.assertIn("Interpret short replies such as", prompt)
 
 
 if __name__ == "__main__":

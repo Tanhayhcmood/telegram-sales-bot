@@ -17,6 +17,7 @@ _bot: Bot | None = None
 _dispatcher: Dispatcher | None = None
 _username: str | None = None
 _polling_task: asyncio.Task | None = None
+_shared_with_public = False
 
 
 def get_growth_bot() -> Bot | None:
@@ -25,6 +26,16 @@ def get_growth_bot() -> Bot | None:
 
 def get_growth_bot_username() -> str | None:
     return _username
+
+
+def growth_bot_shares_public_token() -> bool:
+    from app.services.challenges.public_bot import growth_bot_shares_public_token as shares
+
+    return shares()
+
+
+def is_shared_with_public() -> bool:
+    return _shared_with_public
 
 
 def _webhook_secret() -> str:
@@ -38,10 +49,41 @@ def verify_growth_webhook_secret(candidate: str | None) -> bool:
 
 
 async def setup_growth_bot() -> None:
-    global _bot, _dispatcher, _username, _polling_task
+    global _bot, _dispatcher, _username, _polling_task, _shared_with_public
     if not settings.GROWTH_BOT_TOKEN:
         logger.warning("growth_bot_token_not_set")
         return
+
+    if growth_bot_shares_public_token():
+        from app.services.challenges.public_bot import (
+            get_public_bot,
+            get_public_bot_username,
+            get_public_dispatcher,
+            include_growth_router_for_shared_token,
+        )
+
+        shared_bot = get_public_bot()
+        shared_dispatcher = get_public_dispatcher()
+        if not shared_bot or not shared_dispatcher:
+            raise RuntimeError("The shared public bot must initialize before the Growth bot")
+        include_growth_router_for_shared_token()
+        _bot = shared_bot
+        _dispatcher = shared_dispatcher
+        _username = get_public_bot_username()
+        _shared_with_public = True
+        base = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+        url = (
+            base.rstrip("/") + "/tg-api/public-bot/webhook"
+            if base else None
+        )
+        logger.info(
+            "growth_bot_shared_public_dispatcher",
+            bot_username=_username or "unknown",
+            webhook_url=url,
+            mode="webhook" if url else "polling",
+        )
+        return
+
     _bot = Bot(
         token=settings.GROWTH_BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -55,13 +97,17 @@ async def setup_growth_bot() -> None:
     base = os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     if base:
         url = base.rstrip("/") + "/tg-api/growth-bot/webhook"
-        await _bot.set_webhook(
+        from app.services.telegram_webhooks import ensure_telegram_webhook
+
+        configured = await ensure_telegram_webhook(
+            _bot,
             url=url,
+            owner_username=_username,
             secret_token=_webhook_secret(),
-            drop_pending_updates=False,
             allowed_updates=["message", "chat_member"],
         )
-        logger.info("growth_bot_webhook_set", url=url)
+        if not configured:
+            raise RuntimeError("Growth bot webhook setup was skipped because its token is already assigned")
         return
     await _bot.delete_webhook(drop_pending_updates=False)
     _polling_task = asyncio.create_task(
@@ -73,7 +119,7 @@ async def setup_growth_bot() -> None:
 
 
 async def process_update(update_data: dict) -> None:
-    if not _bot or not _dispatcher:
+    if _shared_with_public or not _bot or not _dispatcher:
         return
     try:
         update = Update.model_validate(update_data)
@@ -83,7 +129,7 @@ async def process_update(update_data: dict) -> None:
 
 
 async def shutdown_growth_bot() -> None:
-    global _polling_task, _bot
+    global _polling_task, _bot, _dispatcher, _shared_with_public
     if _polling_task:
         _polling_task.cancel()
         try:
@@ -91,9 +137,11 @@ async def shutdown_growth_bot() -> None:
         except asyncio.CancelledError:
             pass
         _polling_task = None
-    if _bot:
+    if _bot and not _shared_with_public:
         try:
             await _bot.session.close()
         except Exception as exc:
             logger.error("growth_bot_shutdown_failed", error=str(exc)[:160])
-        _bot = None
+    _bot = None
+    _dispatcher = None
+    _shared_with_public = False

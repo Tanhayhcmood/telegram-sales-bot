@@ -234,6 +234,8 @@ def get_checkout_context_prompt(state: dict, language: str) -> str:
     label = labels_fa.get(stage, labels_fa["discovery"]) if language == "fa" else labels_en.get(stage, labels_en["discovery"])
     return (
         f"CHECKOUT CONTEXT: {label}. Selected plan: {plan}. "
+        "Interpret a short confirmation such as yes, okay, بله, or باشه using the immediately preceding assistant turn. "
+        "If the customer agrees but has not named a currency/network, ask only for the missing choice; do not send an address yet. "
         "Never claim payment verification, order completion, or service activation "
         "unless the context explicitly says that stage is completed."
     )

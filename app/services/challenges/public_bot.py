@@ -38,6 +38,7 @@ _bot: Bot | None = None
 _dispatcher: Dispatcher | None = None
 _username: str | None = None
 _polling_task: asyncio.Task | None = None
+_growth_router_included = False
 
 
 def get_public_bot_username() -> str | None:
@@ -46,6 +47,31 @@ def get_public_bot_username() -> str | None:
 
 def get_public_bot() -> Bot | None:
     return _bot
+
+
+def get_public_dispatcher() -> Dispatcher | None:
+    return _dispatcher
+
+
+def growth_bot_shares_public_token() -> bool:
+    return bool(
+        settings.public_bot_token
+        and settings.GROWTH_BOT_TOKEN
+        and settings.public_bot_token == settings.GROWTH_BOT_TOKEN
+    )
+
+
+def include_growth_router_for_shared_token() -> bool:
+    """Attach Growth handlers to the public dispatcher when both tokens match."""
+    global _growth_router_included
+    if not growth_bot_shares_public_token() or _dispatcher is None:
+        return False
+    if not _growth_router_included:
+        from app.services.growth.public_handlers import router as growth_router
+
+        _dispatcher.include_router(growth_router)
+        _growth_router_included = True
+    return True
 
 
 # ── keyboard helpers ───────────────────────────────────────────────────────
@@ -652,7 +678,7 @@ async def _run_polling(bot: Bot, dispatcher: Dispatcher) -> None:
 
 
 async def setup_public_bot() -> None:
-    global _bot, _dispatcher, _username, _polling_task
+    global _bot, _dispatcher, _username, _polling_task, _growth_router_included
     if not settings.public_bot_token:
         logger.warning("public_bot_token_not_set")
         return
@@ -661,10 +687,20 @@ async def setup_public_bot() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     _dispatcher = Dispatcher(storage=MemoryStorage())
+    if growth_bot_shares_public_token():
+        from app.services.growth.public_handlers import router as growth_router
+
+        _dispatcher.include_router(growth_router)
+        _growth_router_included = True
+        logger.info(
+            "public_growth_dispatcher_shared",
+            bot_username=_username or "pending_identity",
+        )
     _dispatcher.include_router(router)
     try:
         me = await _bot.get_me()
         _username = me.username
+        logger.info("public_bot_identity", bot_username=_username or "unknown")
     except Exception as exc:
         logger.error("public_bot_identity_failed", error=str(exc))
     webhook_url = (
@@ -673,15 +709,23 @@ async def setup_public_bot() -> None:
     if webhook_url:
         url = webhook_url.rstrip("/") + "/tg-api/public-bot/webhook"
         try:
-            await _bot.set_webhook(
+            from app.services.telegram_webhooks import ensure_telegram_webhook
+
+            configured = await ensure_telegram_webhook(
+                _bot,
                 url=url,
-                drop_pending_updates=False,
+                owner_username=_username,
                 allowed_updates=["message", "callback_query", "chat_member"],
             )
-            logger.info("public_bot_webhook_set", url=url)
+            if not configured:
+                raise RuntimeError("Public bot token is already assigned to a different webhook URL")
             return
         except Exception as exc:
-            logger.error("public_bot_webhook_failed_falling_back_polling", error=str(exc))
+            # Do not delete a possibly valid webhook or start polling when a
+            # webhook URL is configured. A token can have only one update
+            # consumer, so that fallback could silently steal its updates.
+            logger.error("public_bot_webhook_setup_failed", error=str(exc))
+            return
     try:
         await _bot.delete_webhook(drop_pending_updates=False)
         logger.info("public_bot_webhook_cleared_for_polling")
