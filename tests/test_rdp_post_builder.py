@@ -23,19 +23,22 @@ class RdpPostBuilderTests(unittest.TestCase):
         values.update(overrides)
         return build_rdp_post(**values)
 
-    def test_approved_copy_excludes_site_promotions(self):
+    def test_approved_copy_has_requested_footer_and_no_old_purchase_headline(self):
         post, image = self.build()
         self.assertTrue(post.startswith("🔥 FREE RDP • FREE VPS • WINDOWS RDP • CLOUD VPS 🔥\n"))
         self.assertEqual(image, "GENERATE_VPS_DESKTOP")
-        self.assertNotIn("Buy directly from the site", post)
-        self.assertNotIn("VPS24H.COM", post)
         self.assertIn("📍 🌐 Unknown · Port 3389", post)
         self.assertIn("every ~6 hours", post)
-        self.assertIn("<b>⚡ Instant purchase 24/7 from Telegram admin <a href=\"https://t.me/VPS24H\">@VPS24H</a></b>", post)
-        admin_cta = '<b>⚡ Instant purchase 24/7 from Telegram admin <a href="https://t.me/VPS24H">@VPS24H</a></b>'
-        self.assertEqual(post.count(admin_cta), 2)
-        self.assertIn("──────────────────────────────\n🚀 Connect", post)
-        self.assertIn("📌 Save this post · Share with friends!\n════════", post)
+        self.assertNotIn("Instant purchase 24/7 from Telegram admin", post)
+        self.assertNotIn("VPS24H.COM</b>", post)
+        self.assertEqual(post.count("🏪 Verification"), 1)
+        self.assertEqual(post.count("🌐 Website"), 1)
+        self.assertEqual(post.count("🎧 Support"), 1)
+        self.assertTrue(post.endswith(
+            '🏪 Verification — <a href="https://t.me/TRUSTVPS24H">@TRUSTVPS24H</a>\n'
+            '🌐 Website — <a href="https://vps24h-website-0wlk.onrender.com/">VPS24H.COM</a>\n'
+            '🎧 Support <a href="https://t.me/VPS24H">@VPS24H</a>'
+        ))
 
     def test_only_server_fields_change_and_channel_link_is_scoped(self):
         post, _ = self.build(ip="198.51.100.24", password="p<&ss", country_name="Germany", country_flag="🇩🇪")
@@ -53,7 +56,7 @@ class RdpPostBuilderTests(unittest.TestCase):
         self.assertEqual(removed, 0)
         self.assertLessEqual(rdp_caption_utf16_length(caption), 1024)
         self.assertIn("🚀 Connect: mstsc → paste IP → login", caption)
-        self.assertTrue(caption.endswith("</b>"))
+        self.assertIn('🎧 Support <a href="https://t.me/VPS24H">@VPS24H</a>', caption)
 
     def test_long_fake_details_compact_only_divider_rules(self):
         post, _ = self.build(
@@ -88,8 +91,8 @@ class RdpPostBuilderTests(unittest.TestCase):
         self.assertIn("203.0.113.42", fitted)
         self.assertIn("TEST-ONLY-NOT-A-REAL-LOGIN", fitted)
         self.assertIn('<a href="https://t.me/freeserver11">channel</a>', fitted)
-        self.assertNotIn("Buy directly from the site", fitted)
-        self.assertNotIn("VPS24H.COM", fitted)
+        self.assertNotIn("Instant purchase 24/7 from Telegram admin", fitted)
+        self.assertIn("VPS24H.COM", fitted)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 TEHRAN = ZoneInfo("Asia/Tehran")
 FIXED_USERNAME = "Administrator"
 ADMIN_URL = "https://t.me/VPS24H"
+TRUST_URL = "https://t.me/TRUSTVPS24H"
+WEBSITE_URL = "https://vps24h-website-0wlk.onrender.com/"
 
 # The publisher resolves this marker to a fresh Playwright screenshot.
 RDP_BANNER_IMAGE = "GENERATE_VPS_DESKTOP"
@@ -82,12 +84,12 @@ def build_rdp_post(
     else:
         location = f"{escape(country_flag)} {escape(country_name)}".strip()
     channel_link = _channel_link(channel_username)
+    trust_link = f'<a href="{TRUST_URL}">@TRUSTVPS24H</a>'
+    website_link = f'<a href="{WEBSITE_URL}">VPS24H.COM</a>'
     admin_link = f'<a href="{ADMIN_URL}">@VPS24H</a>'
 
     text = (
         "🔥 FREE RDP • FREE VPS • WINDOWS RDP • CLOUD VPS 🔥\n"
-        "═══════════════════════════════════\n"
-        f"<b>⚡ Instant purchase 24/7 from Telegram admin {admin_link}</b>\n"
         "═══════════════════════════════════\n"
         "📡 Live server drop — free access for everyone\n"
         "🔓 Full admin rights · Windows Server\n"
@@ -107,9 +109,10 @@ def build_rdp_post(
         "──────────────────────────────\n"
         "🚀 Connect: mstsc → paste IP → login\n"
         "✅ Works on PC · Mac · Android · \n\n"
-        "📌 Save this post · Share with friends!\n"
-        "═══════════════════════════════════\n"
-        f"<b>⚡ Instant purchase 24/7 from Telegram admin {admin_link}</b>"
+        "📌 Save this post · Share with friends!\n\n"
+        f"🏪 Verification — {trust_link}\n"
+        f"🌐 Website — {website_link}\n"
+        f"🎧 Support {admin_link}"
     )
     return text, RDP_BANNER_IMAGE
 
