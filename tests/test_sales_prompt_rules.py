@@ -1,72 +1,41 @@
 import unittest
 
-from app.services.ai.prompts import _SYSTEM_BASE, get_system_prompt
+from app.services.ai.prompts import get_system_prompt, get_objection_handler, get_followup_message
 
 
 class SalesPromptRulesTests(unittest.TestCase):
-    def test_sara_identity_and_no_repeat_greeting_rule(self):
+    def test_prompt_is_english_only_and_truthful_about_ai_identity(self):
         prompt = get_system_prompt("fa", is_first_reply=False)
+        self.assertIn("Reply in clear, natural English only", prompt)
+        self.assertIn("never claim to be human", prompt)
+        self.assertIn("do not greet again", prompt)
 
-        self.assertIn("You are Sara", prompt)
-        self.assertIn("answer naturally and honestly", prompt)
-        self.assertIn("Never claim to be human", prompt)
-        self.assertNotIn("virtual sales assistant", prompt)
-        self.assertIn("Do not greet again", prompt)
-
-    def test_legacy_language_prompts_do_not_instruct_identity_deception(self):
-        all_prompts = "\n".join(_SYSTEM_BASE.values()).casefold()
-
-        for phrase in (
-            "real human",
-            "echter mensch",
-            "vrai humain",
-            "persona real",
-            "gerçek bir danışman",
-            "реальный консультант",
-            "никогда не раскрывай, что ты бот",
-            "ne jamais se révéler comme bot",
-        ):
-            self.assertNotIn(phrase, all_prompts)
-
-    def test_customer_context_skips_discovery(self):
-        prompt = get_system_prompt("fa", customer_provided_context=True)
-
-        self.assertIn("Do not ask what they need the server for", prompt)
-        self.assertIn("Recommend the closest plan directly", prompt)
-
-    def test_language_policy_has_only_persian_and_english_modes(self):
-        prompt = get_system_prompt("nl")
-
-        self.assertIn("every other language → reply only in clear, standard English", prompt)
-        self.assertIn("selected response mode is English", prompt)
-        self.assertNotIn("selected response mode is Dutch", prompt)
-
-    def test_free_server_policy_forbids_inventing_free_private_servers(self):
-        prompt = get_system_prompt("fa")
-
-        self.assertIn("Free server offers are announced only in the channel", prompt)
-        self.assertIn("never claim or imply that a private server is free", prompt)
-        self.assertIn("fixed-style reply", prompt)
-        self.assertNotIn("show all four plans for this question", prompt)
-        self.assertIn("ULTRA is $38/month", prompt)
-        self.assertIn("$35/month", prompt)
-        self.assertNotIn("ULTRA is quote-only", prompt)
-
-    def test_payment_policy_requires_explicit_address_or_checkout_choice(self):
+    def test_prompt_uses_only_current_catalog_prices_and_specs(self):
         prompt = get_system_prompt("en")
+        self.assertIn("ENTRY LEVEL: $11/month currently", prompt)
+        self.assertIn("POWER: $20/month currently", prompt)
+        self.assertIn("ELITE: $31/month currently", prompt)
+        self.assertIn("ULTRA: $35/month currently", prompt)
+        self.assertIn("Cloud Starter: $10/month", prompt)
+        self.assertNotIn("Starter: $3/mo", prompt)
+        self.assertNotIn("Basic: $7/mo", prompt)
 
-        self.assertIn("A price, plan, or specification question never starts checkout", prompt)
-        self.assertIn("A general payment-method question gets supported methods only", prompt)
-        self.assertIn("Send only the matching configured address", prompt)
-        self.assertIn("do not send addresses yet", prompt)
-        self.assertIn("A price question is informational", prompt)
+    def test_prompt_answers_direct_question_and_uses_history(self):
+        prompt = get_system_prompt("en", direct_sales_question=True)
+        self.assertIn("Answer the direct product/price/comparison question now", prompt)
+        self.assertIn("Read the conversation context", prompt)
+        self.assertIn("Never repeat an earlier answer", prompt)
 
-    def test_persian_prompt_keeps_price_and_specs_separate_from_wallets(self):
-        prompt = get_system_prompt("fa")
+    def test_payment_and_escalation_boundaries_are_explicit(self):
+        prompt = get_system_prompt("en")
+        self.assertIn("A price, plan, comparison, or specification question is not purchase consent", prompt)
+        self.assertIn("Never invent, transcribe, or expose a wallet address", prompt)
+        self.assertIn("unless trusted application state says so", prompt)
+        self.assertIn("use the application's human-support handoff", prompt)
 
-        self.assertIn("قیمت‌پرسیدن، پرسیدن مشخصات یا نام‌بردن از یک پلن به معنی آمادگی خرید نیست", prompt)
-        self.assertIn("آدرس فقط بعد از درخواست صریح آدرس", prompt)
-        self.assertIn("قیمت‌پرسیدن", prompt)
+    def test_objection_and_followup_templates_are_english(self):
+        self.assertIn("without pressure", get_objection_handler("price", "fa"))
+        self.assertIn("checking whether you have any questions", get_followup_message("day_1", "fa"))
 
 
 if __name__ == "__main__":
