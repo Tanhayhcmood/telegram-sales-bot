@@ -1,11 +1,9 @@
-"""Deterministic answers for direct Persian plan questions.
+"""English direct sales answers backed only by the published plan catalog.
 
-These questions are not needs-discovery prompts.  Once a customer has shared
-their use case, asking for it again feels like the conversation lost state.
-Keep this small router ahead of the LLM so pricing and adjacent-plan questions
-always get a useful answer.
+This router handles exact product facts locally (without an LLM call). Other
+questions remain eligible for the conversation model, which uses the customer's
+history and answers in context.
 """
-
 from __future__ import annotations
 
 import re
@@ -13,429 +11,219 @@ from collections.abc import Iterable
 
 PLAN_ORDER = ("ENTRY LEVEL", "POWER", "ELITE", "ULTRA")
 
-_PLAN_ALIASES = {
-    "ENTRY LEVEL": ("ENTRY LEVEL", "ENTRY", "پلن پایه", "پلن ورودی"),
-    "POWER": ("POWER",),
-    "ELITE": ("ELITE",),
-    "ULTRA": ("ULTRA",),
-}
-
-_FA_PLAN_DETAILS = {
+# Keep the prices/specifications aligned with app/services/sales/recommender.py.
+PLANS = {
     "ENTRY LEVEL": {
-        "label": "ENTRY",
-        "specs": "۴ هسته، ۸ گیگ رم و ۱۲۰ گیگ SSD",
-        "price": "۱۱ دلار در ماه (تخفیف‌دار)",
-        "benefit": "برای استفاده شخصی و کارهای سبک",
+        "price": 11, "regular": 16, "cpu": 4, "ram": 8, "disk": "120 GB SSD",
+        "bandwidth": "1 Gbps", "best_for": "light projects, testing, and small bots",
     },
     "POWER": {
-        "label": "POWER",
-        "specs": "۶ هسته، ۱۶ گیگ رم و ۲۵۰ گیگ SSD",
-        "price": "۲۰ دلار در ماه (تخفیف‌دار)",
-        "benefit": "برای یه سرور گیم با چند نفر دوستت، چند بات و کارهای رو‌به‌رشد",
+        "price": 20, "regular": 28, "cpu": 6, "ram": 16, "disk": "250 GB SSD",
+        "bandwidth": "2 Gbps", "best_for": "websites, several bots, and medium game servers",
     },
     "ELITE": {
-        "label": "ELITE",
-        "specs": "۸ هسته، ۳۲ گیگ رم و ۵۰۰ گیگ SSD",
-        "price": "۳۱ دلار در ماه (تخفیف‌دار)",
-        "benefit": "برای پروژه‌های سنگین‌تر و ترافیک بالاتر",
+        "price": 31, "regular": 45, "cpu": 8, "ram": 32, "disk": "500 GB SSD",
+        "bandwidth": "2 Gbps", "best_for": "busy public game servers and heavier projects",
     },
     "ULTRA": {
-        "label": "ULTRA",
-        "specs": "۱۲ هسته، ۶۴ گیگ رم و ۱ ترابایت SSD",
-        "price": "۳۸ دلار در ماه، با تخفیف ۳۵ دلار در ماه",
-        "benefit": "بالاترین گزینه برای پروژه‌های حرفه‌ای و پرترافیک",
+        "price": 35, "regular": 38, "cpu": 12, "ram": 64, "disk": "1 TB SSD",
+        "bandwidth": "5 Gbps", "best_for": "professional and high-traffic workloads",
     },
 }
 
-
-def _normalize_digits(text: str) -> str:
-    translation = str.maketrans(
-        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
-        "01234567890123456789",
-    )
-    return text.translate(translation)
-
-
-def _normalized(text: str) -> str:
-    text = _normalize_digits(text or "").replace("\u200c", "").casefold()
-    text = re.sub(r"[؟?!،؛,:.()\[\]{}«»\"']", " ", text)
-    return " ".join(text.split())
+_PLAN_ALIASES = {
+    "ENTRY LEVEL": ("entry level", "entry"),
+    "POWER": ("power",),
+    "ELITE": ("elite",),
+    "ULTRA": ("ultra",),
+}
 
 
-def _contains_any(text: str, phrases: Iterable[str]) -> bool:
-    return any(phrase in text for phrase in phrases)
+def _normalize(text: str) -> str:
+    return " ".join((text or "").casefold().replace("\u200c", " ").split())
+
+
+def _contains_any(text: str, terms: Iterable[str]) -> bool:
+    return any(term in text for term in terms)
+
+
+def _plans_in_text(text: str) -> list[str]:
+    normalized = _normalize(text)
+    found = []
+    for plan, aliases in _PLAN_ALIASES.items():
+        positions = [normalized.find(alias) for alias in aliases if normalized.find(alias) >= 0]
+        if positions:
+            found.append((min(positions), plan))
+    return [plan for _, plan in sorted(found)]
+
+
+def _current_plan(history: list[dict] | None) -> str | None:
+    for message in reversed(history or []):
+        if message.get("role") == "assistant":
+            plans = _plans_in_text(message.get("content", ""))
+            if plans:
+                return plans[0]
+    return None
 
 
 def _is_free_server_request(text: str) -> bool:
-    """Share the deterministic bilingual free/trial server classifier."""
     from app.services.userbot.outbound_guard import is_free_server_request
     return is_free_server_request(text)
 
 
-_FREE_SERVER_BANDWIDTH_FA = {
-    "ENTRY LEVEL": "۱ گیگابیت بر ثانیه",
-    "POWER": "۲ گیگابیت بر ثانیه",
-    "ELITE": "۲ گیگابیت بر ثانیه",
-    "ULTRA": "۵ گیگابیت بر ثانیه",
-}
-
-_FREE_SERVER_CATALOG_EN = (
-    ("ENTRY LEVEL", "4 vCPU, 8 GB RAM, 120 GB SSD, 1 Gbps", "$11/month (discounted)"),
-    ("POWER", "6 vCPU, 16 GB RAM, 250 GB SSD, 2 Gbps", "$20/month (discounted)"),
-    ("ELITE", "8 vCPU, 32 GB RAM, 500 GB SSD, 2 Gbps", "$31/month (discounted)"),
-    ("ULTRA", "12 vCPU, 64 GB RAM, 1 TB SSD, 5 Gbps", "$38/month regular, currently discounted to $35/month"),
-)
-
-
-def get_free_server_reply(text: str, language: str) -> str | None:
-    """Return a fixed, catalog-backed answer for free-server inquiries."""
-    if not _is_free_server_request(text):
-        return None
-
-    if language == "fa":
-        plan_lines = []
-        for plan_name in PLAN_ORDER:
-            plan = _FA_PLAN_DETAILS[plan_name]
-            plan_lines.append(
-                f"• {plan_name} — {plan['specs']}، "
-                f"{_FREE_SERVER_BANDWIDTH_FA[plan_name]}؛ {plan['price']}."
-            )
-        return (
-            "ممنون از پیامتون 🌷 سرورهای رایگان فقط از طریق کانال اعلام می‌شن؛ "
-            "سرورهای شخصی رایگان نیستند و این پلن‌ها با خرید ارائه می‌شن.\n\n"
-            "مشخصات پلن‌های سرور شخصی:\n"
-            + "\n".join(plan_lines)
-            + "\n\nاگر بفرمایید برای چه کاری می‌خواید، مناسب‌ترین پلن رو پیشنهاد می‌دم."
-        )
-
-    plan_lines = [
-        f"• {name} — {specs}; {price}."
-        for name, specs, price in _FREE_SERVER_CATALOG_EN
-    ]
+def _catalog_line(name: str) -> str:
+    plan = PLANS[name]
     return (
-        "Thanks for asking. Free server offers are announced only in our channel. "
-        "We do not provide private servers for free; these plans are paid.\n\n"
-        "Current private-server options:\n"
-        + "\n".join(plan_lines)
-        + "\n\nTell me what you plan to use it for, and I’ll suggest the best fit."
+        f"• {name} — ${plan['price']}/month; {plan['cpu']} vCPU, {plan['ram']} GB RAM, "
+        f"{plan['disk']}, {plan['bandwidth']}"
     )
 
 
-def _direct_question_kind(text: str) -> str | None:
-    normalized = _normalized(text)
-
-    # Check adjacent-plan wording first because it can also contain "قیمت".
-    if _contains_any(
-        normalized,
-        (
-            "پلن بعدی",
-            "پلن بعد از این",
-            "بعد از این چی",
-            "بعدی چیه",
-            "بعدش چی",
-            "مرحله بعد",
-            "بالاتر از این",
-            "قوی تر از این",
-            "قویتر از این",
-        ),
-    ):
-        return "next"
-    if _contains_any(
-        normalized,
-        (
-            "ارزون تر",
-            "ارزان تر",
-            "ارزونتر",
-            "ارزانتر",
-            "پایین تر",
-            "پایینتر",
-            "کم هزینه تر",
-            "ارزون تر چی",
-            "ارزان تر چی",
-        ),
-    ):
-        return "cheaper"
-    if _contains_any(
-        normalized,
-        (
-            "گرون تر",
-            "گران تر",
-            "گرونتر",
-            "گرانتر",
-            "بیشتره",
-            "قوی تر",
-            "قویتر",
-        ),
-    ):
-        return "more_expensive"
-    if _contains_any(normalized, ("فرقش", "تفاوتش", "فرق این", "مقایسه")):
-        return "compare"
-    if _contains_any(
-        normalized,
-        (
-            "قیمت",
-            "هزینه",
-            "تعرفه",
-            "چنده",
-            "چندن",
-            "چقدره",
-            "چقدر میشه",
-        ),
-    ):
-        return "price"
-    return None
-
-
-def _plans_in_text(text: str) -> list[str]:
-    normalized = _normalized(text)
-    found_with_positions: list[tuple[int, str]] = []
-    for plan in PLAN_ORDER:
-        positions = [
-            normalized.find(alias.casefold())
-            for alias in _PLAN_ALIASES[plan]
-            if normalized.find(alias.casefold()) >= 0
-        ]
-        if positions:
-            found_with_positions.append((min(positions), plan))
-    return [plan for _, plan in sorted(found_with_positions)]
-
-
-def _current_plan(history: list[dict]) -> str | None:
-    """Use the first plan in the latest assistant recommendation as current."""
-    for message in reversed(history):
-        if message.get("role") != "assistant":
-            continue
-        plans = _plans_in_text(message.get("content", ""))
-        if plans:
-            return plans[0]
-    return None
-
-
-def _plan_details(plan_name: str) -> dict:
-    return _FA_PLAN_DETAILS[plan_name]
-
-
-def _plan_index(plan_name: str | None) -> int:
-    return PLAN_ORDER.index(plan_name) if plan_name in PLAN_ORDER else 0
-
-
-def _plan_line(plan_name: str) -> str:
-    plan = _plan_details(plan_name)
+def get_free_server_reply(text: str, language: str = "en") -> str | None:
+    """Clarify the free-private-server policy and give accurate paid VPS options."""
+    if not _is_free_server_request(text):
+        return None
+    catalog = "\n".join(_catalog_line(plan) for plan in PLAN_ORDER)
     return (
-        f"{plan['specs']} و {plan['price']}. "
-        f"{plan['benefit']}."
+        "Free server giveaways, if available, are announced in our channel. We do not provide "
+        "private VPS servers for free. Our paid VPS plans start at $11/month:\n"
+        f"{catalog}\nTell me your workload and I can narrow this down to the best fit."
     )
 
 
 def has_customer_context_hint(text: str) -> bool:
-    """Return whether the current message already contains a concrete need."""
-    normalized = _normalized(text)
+    normalized = _normalize(text)
     return bool(
-        _contains_any(
-            normalized,
-            (
-                "گیم",
-                "بازی",
-                "سرور بازی",
-                "بات",
-                "ربات",
-                "سایت",
-                "وبسایت",
-                "فروشگاه",
-                "شخصی",
-                "سبک",
-                "تست",
-                "پروژه",
-                "game",
-                "bot",
-                "website",
-                "wordpress",
-                "testing",
-                "personal",
-            ),
-        )
-        or re.search(r"\d+\s*(?:گیگ|gb|رم|ram|هسته|core|vcpu|cpu)", normalized)
+        _contains_any(normalized, (
+            "game", "gaming", "server", "website", "wordpress", "bot", "shop", "store",
+            "database", "api", "cloud", "dedicated", "testing", "personal", "project",
+            "players", "users", "vps", "hosting",
+        ))
+        or re.search(r"\b\d+\s*(?:gb|tb|ram|cpu|cores?|vcpu|players?|users?)\b", normalized)
     )
 
 
-def _plan_for_customer_context(text: str) -> tuple[str, str] | None:
-    """Choose a safe first recommendation from an explicit use-case/spec hint."""
-    normalized = _normalized(text)
+def _wants_specs(text: str) -> bool:
+    normalized = _normalize(text)
+    return _contains_any(normalized, (
+        "spec", "specs", "specification", "configuration", "config", "cpu", "vcpu",
+        "ram", "storage", "disk", "bandwidth", "gbps", "full details",
+    ))
 
-    ram_match = re.search(r"(\d+)\s*(?:گیگ|gb)\s*(?:رم|ram)?", normalized)
-    if ram_match:
-        ram = int(ram_match.group(1))
-        if ram >= 64:
-            return "ULTRA", "این مقدار رم"
-        if ram >= 32:
-            return "ELITE", "این مقدار رم"
-        # Keep headroom for the customer's requested size, as requested by
-        # the sales flow: an 8 GB request should not be matched to the floor.
-        if ram >= 8:
-            return "POWER", "این مقدار رم"
-        return "ENTRY LEVEL", "این مقدار رم"
 
-    core_match = re.search(r"(\d+)\s*(?:هسته|core|vcpu|cpu)", normalized)
-    if core_match:
-        cores = int(core_match.group(1))
-        if cores >= 12:
-            return "ULTRA", "این تعداد هسته"
-        if cores >= 8:
-            return "ELITE", "این تعداد هسته"
-        if cores >= 6:
-            return "POWER", "این تعداد هسته"
-        return "ENTRY LEVEL", "این تعداد هسته"
-
-    if _contains_any(
-        normalized,
-        ("پروژه سنگین", "ترافیک بالا", "بازی پرکاربر", "heavy", "high traffic"),
-    ):
-        return "ELITE", "پروژه یا ترافیک سنگین"
-    if _contains_any(
-        normalized,
-        ("گیم", "بازی", "بات", "ربات", "سایت", "وبسایت", "فروشگاه", "game", "bot", "website"),
-    ):
-        return "POWER", "این کاربرد"
-    if _contains_any(normalized, ("شخصی", "سبک", "تست", "personal", "light", "testing")):
-        return "ENTRY LEVEL", "این کاربرد سبک"
+def _question_kind(text: str) -> str | None:
+    normalized = _normalize(text)
+    if _contains_any(normalized, ("next plan", "next tier", "higher plan", "upgrade", "more powerful")):
+        return "next"
+    if _contains_any(normalized, ("cheaper", "lower plan", "less expensive", "lowest price", "cheapest")):
+        return "cheaper"
+    if _contains_any(normalized, ("compare", "comparison", "difference", "different from")):
+        return "compare"
+    if _contains_any(normalized, ("discount", "save", "savings", "how much off")):
+        return "discount"
+    if _contains_any(normalized, ("price", "pricing", "cost", "how much", "monthly fee")):
+        return "price"
+    if _contains_any(normalized, ("what are the specs", "specs of", "specification", "configuration")):
+        return "specs"
     return None
 
 
-def _context_reply(plan_name: str, reason: str) -> str:
-    plan = _plan_details(plan_name)
-    return (
-        f"برای {reason}، پلن {plan['label']} مناسبه: {plan['specs']} و "
-        f"{plan['price']}. {plan['benefit']}."
-    )
-
-
-_DISCOUNT_DETAILS = {
-    "ENTRY LEVEL": ("16", "11", "5"),
-    "POWER": ("28", "20", "8"),
-    "ELITE": ("45", "31", "14"),
-}
-
-
-def _is_discount_question(text: str) -> bool:
-    normalized = _normalized(text)
-    return bool(
-        _contains_any(
-            normalized,
-            (
-                "تخفیف",
-                "چقدر کمتر",
-                "چند دلار کم",
-                "discount",
-                "save",
-            ),
-        )
-        or re.search(r"\boff\b", normalized)
-    )
-
-
-def get_discount_reply(
-    text: str,
-    history: list[dict],
-    language: str,
-) -> str | None:
-    """Return the fixed discount answer when the customer asks about savings."""
-    if not _is_discount_question(text):
-        return None
-
-    plan_name = _current_plan(history) or (_plans_in_text(text) or ["POWER"])[0]
-    if plan_name == "ULTRA":
-        if language == "fa" or re.search(r"[\u0600-\u06ff]", text or ""):
-            return "قیمت اصلی ULTRA ماهی ۳۸ دلاره و الان با تخفیف، ماهی ۳۵ دلار فروخته می‌شه."
-        return "ULTRA is $38/month at the regular price and currently discounted to $35/month."
-
-    regular, current, savings = _DISCOUNT_DETAILS[plan_name]
-    if language == "fa":
+def _format_plan(plan_name: str, include_specs: bool = True) -> str:
+    plan = PLANS[plan_name]
+    if include_specs:
         return (
-            f"روی پلن {plan_name} الان ۳۰٪ تخفیف داریم؛ از {regular} دلار در ماه "
-            f"شده {current} دلار، یعنی {savings} دلار کمتر."
-        )
-    if language != "en":
-        # The fixed English sentence must not leak into another language.
-        # Let the language-aware model answer instead.
-        return None
-    return (
-        f"{plan_name} is currently 30% off — from ${regular}/month down to "
-        f"${current}/month, so you save ${savings}."
-    )
-
-
-def _compare_line(left: str, right: str) -> str:
-    left_plan = _plan_details(left)
-    right_plan = _plan_details(right)
-    return (
-        f"{left_plan['label']} نسبت به {right_plan['label']}، "
-        f"{left_plan['specs']} داره و {left_plan['price']}؛ "
-        f"{right_plan['label']} {right_plan['specs']} و {right_plan['price']} داره."
-    )
+            f"{plan_name} is ${plan['price']}/month ({plan['regular']} regular). "
+            f"It includes {plan['cpu']} vCPU, {plan['ram']} GB RAM, {plan['disk']}, and {plan['bandwidth']}. "
+            f"It is best for {plan['best_for']} ."
+        ).replace("best for ", "best for ").replace(" .", ".")
+    return f"{plan_name} is ${plan['price']}/month."
 
 
 def get_direct_sales_reply(
     text: str,
-    history: list[dict],
-    language: str,
+    history: list[dict] | None,
+    language: str = "en",
 ) -> str | None:
-    """Return a direct Persian plan answer, or None for normal LLM handling."""
-    free_server_reply = get_free_server_reply(text, language)
-    if free_server_reply:
-        return free_server_reply
+    """Answer explicit VPS plan, price and comparison questions in English."""
+    if _is_free_server_request(text):
+        return get_free_server_reply(text, "en")
 
-    # These fixed answers are Persian by design. Any other language must go
-    # through the language-aware model prompt instead of receiving Persian.
-    if language != "fa":
-        return None
+    normalized = _normalize(text)
+    kind = _question_kind(text)
+    mentioned = _plans_in_text(text)
+    current = mentioned[0] if mentioned else _current_plan(history)
 
-    kind = _direct_question_kind(text)
     if kind is None:
-        context_plan = _plan_for_customer_context(text)
-        if context_plan:
-            return _context_reply(*context_plan)
+        if not current and has_customer_context_hint(text):
+            if _contains_any(normalized, ("cloud", "auto-scaling", "microservices")):
+                return "For cloud hosting, Cloud Starter is $10/month (2 vCPU, 4 GB RAM, 100 GB SSD, 10 TB). What workload and expected traffic should I size it for?"
+            if _contains_any(normalized, ("dedicated", "bare metal", "machine learning", "large database")):
+                return "Dedicated servers start at $60/month. What workload and minimum CPU/RAM requirements do you have so I can identify the right tier?"
+            return (
+                "For a VPS, ENTRY LEVEL starts at $11/month and is suited to lighter workloads. "
+                "POWER at $20/month fits websites, several bots, or medium game servers. "
+                "What are you planning to run, and roughly how many users or players do you expect?"
+            )
         return None
 
-    current = _current_plan(history) or (_plans_in_text(text) or ["ENTRY LEVEL"])[0]
-    current_index = _plan_index(current)
+    if not current:
+        current = mentioned[0] if mentioned else "ENTRY LEVEL"
+    index = PLAN_ORDER.index(current)
 
     if kind == "next":
-        if current_index >= len(PLAN_ORDER) - 1:
-            return "ULTRA بالاترین پلنه و گزینه‌ای بالاتر از این نداریم. اگر مشخصات حرفه‌ای‌تری لازم داری، باید کانفیگ سفارشی بررسی بشه."
-        target = PLAN_ORDER[current_index + 1]
-        return (
-            f"پلن بعدی {target} هست، {_plan_line(target)} "
-            f"می‌خوای همین رو ثبت کنم یا {_plan_details(current)['label']} برات کافیه؟"
-        )
+        if index == len(PLAN_ORDER) - 1:
+            return "ULTRA is our highest listed VPS tier at $35/month. If you need more than 12 vCPU, 64 GB RAM, or 1 TB SSD, tell me the exact requirement and I’ll check whether a custom option is available."
+        target = PLAN_ORDER[index + 1]
+        return f"The next tier is {_format_plan(target)} Would you like the full specs or help checking whether it fits your workload?"
 
     if kind == "cheaper":
-        if current_index == 0:
-            return "ENTRY پایین‌ترین پلنه: ۴ هسته، ۸ گیگ رم و ۱۲۰ گیگ SSD با قیمت ۱۱ دلار در ماه (تخفیف‌دار)."
-        target = PLAN_ORDER[current_index - 1]
-        return f"بله، گزینه ارزان‌تر {target} هست؛ {_plan_line(target)}"
+        if index == 0:
+            return "ENTRY LEVEL is our lowest listed VPS plan at $11/month, with 4 vCPU, 8 GB RAM, and 120 GB SSD."
+        target = PLAN_ORDER[index - 1]
+        return f"A lower-cost option is {_format_plan(target)}"
 
-    if kind == "more_expensive":
-        if current_index >= len(PLAN_ORDER) - 1:
-            return "ULTRA بالاترین پلنه و گزینه‌ای گران‌تر از این نداریم. برای نیاز خاص می‌تونیم کانفیگ سفارشی بررسی کنیم."
-        target = PLAN_ORDER[current_index + 1]
-        return f"بله، گزینه قوی‌تر و گران‌تر {target} هست؛ {_plan_line(target)}"
-
-    if kind == "compare":
-        if current_index == 0:
-            return "ENTRY پایین‌ترین پلنه؛ برای مقایسه با پلن بالاتر، POWER شش هسته، ۱۶ گیگ رم و ۲۵۰ گیگ SSD داره و ۲۰ دلار در ماهه."
-        previous = PLAN_ORDER[current_index - 1]
-        return _compare_line(current, previous)
+    if kind == "discount":
+        plan = PLANS[current]
+        savings = plan["regular"] - plan["price"]
+        return f"{current} is currently ${plan['price']}/month, down from ${plan['regular']}/month — a saving of ${savings} per month."
 
     if kind == "price":
-        plan = _plan_details(current)
-        price = plan["price"]
-        if price == "قیمت با استعلام":
-            answer = f"قیمت {plan['label']} با استعلام اعلام می‌شه."
-        else:
-            answer = f"قیمت {plan['label']}: {price}."
-        normalized = _normalized(text)
-        if _contains_any(normalized, ("مشخصات", "spec", "specs", "specification", "رم", "هسته", "ssd", "cpu", "ram")):
-            return f"{answer} {_plan_line(current)}"
-        return answer
+        if mentioned:
+            plan = PLANS[current]
+            answer = f"{current} is ${plan['price']}/month (regularly ${plan['regular']}/month)."
+            if _wants_specs(text):
+                answer += f" It includes {plan['cpu']} vCPU, {plan['ram']} GB RAM, {plan['disk']}, and {plan['bandwidth']}."
+            return answer
+        return (
+            "Our VPS plans are ENTRY LEVEL at $11/month, POWER at $20/month, "
+            "ELITE at $31/month, and ULTRA at $35/month. Which plan or workload would you like details about?"
+        )
 
-    return f"قیمت {current} {_plan_details(current)['price']} است. {_plan_line(current)}"
+    if kind == "specs":
+        if mentioned:
+            plan = PLANS[current]
+            return f"{current}: {plan['cpu']} vCPU, {plan['ram']} GB RAM, {plan['disk']}, {plan['bandwidth']}, ${plan['price']}/month."
+        return "Which VPS tier do you mean — ENTRY LEVEL, POWER, ELITE, or ULTRA? I can give you its exact specs."
+
+    if kind == "compare":
+        if len(mentioned) >= 2:
+            left, right = mentioned[:2]
+        elif index > 0:
+            left, right = PLAN_ORDER[index - 1], current
+        else:
+            left, right = current, PLAN_ORDER[1]
+        return f"{_format_plan(left)} { _format_plan(right)}"
+
+    return None
+
+
+def get_discount_reply(text: str, history: list[dict], language: str = "en") -> str | None:
+    if not _contains_any(_normalize(text), ("discount", "save", "savings", "how much off")):
+        return None
+    plans = _plans_in_text(text)
+    plan_name = plans[0] if plans else _current_plan(history)
+    if not plan_name:
+        return "Current VPS prices are ENTRY LEVEL $11/month, POWER $20/month, ELITE $31/month, and ULTRA $35/month. Which tier are you asking about?"
+    plan = PLANS[plan_name]
+    savings = plan["regular"] - plan["price"]
+    return f"{plan_name} is currently ${plan['price']}/month, down from ${plan['regular']}/month — you save ${savings} per month."
